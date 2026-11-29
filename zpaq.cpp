@@ -183,8 +183,8 @@ public:
     assert(sem>=0);
     pthread_mutex_lock(&mutex);
     int r=0;
-    if (sem==0) r=pthread_cond_wait(&cv, &mutex);
-    assert(sem>0);
+    while (sem==0) r=pthread_cond_wait(&cv, &mutex);  // several threads
+    assert(sem>0);                                    // may be waiting
     --sem;
     pthread_mutex_unlock(&mutex);
     return r;
