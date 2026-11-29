@@ -61,7 +61,8 @@ the original code.
 ### Archiver (zpaq)
 
 - `add`: input files are read and fragmented in parallel, with 256 KB reads;
-  the index blocks are compressed in the background.
+  a file of 8 MB or more is fragmented by up to 16 threads at once, into the
+  same fragments; the index blocks are compressed in the background.
 - `extract`: output files are written in parallel and kept open across blocks.
 - Windows scan: directories are read in parallel; alternate data streams are
   enumerated in parallel, and files unchanged since the last version keep
@@ -104,6 +105,13 @@ Measured on a Ryzen 7 7840HS (8 cores, 16 threads) under Windows 11, warm cache,
 the two versions taking turns. The times are the best of two rounds; from one
 round to the other they varied by up to 20 %, so the small gains of `-m3` and
 `-m4` are within the noise of a single run.
+
+A single large file gains more, because several threads fragment it at once.
+With a 4.6 GB tar of program files (GCC 16.2, same options, best of two
+rounds), `add -m1` takes 8.8 s instead of 26.9 s (×3.1). Adding the file again
+with `-force`, which reads all of it and finds every fragment in the archive,
+takes 1.7 s instead of 20.0 s (×11.8). The archives have the same size, and
+7.15 tests the one of the fork without error.
 
 ### Raspberry Pi 5
 

@@ -2633,6 +2633,8 @@ struct Frag {
   }
 };
 
+struct ParallelScan;
+
 class ReadJob {
   Mutex mutex;         // protects the fields below
   Semaphore avail;     // signaled when the main thread waits for data
@@ -2642,12 +2644,15 @@ class ReadJob {
   Frag* tail;
   int64_t used;        // bytes in queue, including overhead
   int64_t quota;       // wait when used reaches quota
+  unsigned current;    // large file that add() is consuming, as set
 public:
   const vector<DTMap::iterator>* vf;  // all files being added
   vector<unsigned> files;  // indexes in vf of the files to read, increasing
   unsigned maxfrag, minfrag, hmin;  // fragmentation parameters
+  ParallelScan* pscan; // to scan large files in parallel
   ReadJob(): mwait(false), rwait(false), head(0), tail(0), used(0), quota(0),
-      vf(0), maxfrag(0), minfrag(0), hmin(0) {
+      current(unsigned(-1)), vf(0), maxfrag(0), minfrag(0), hmin(0),
+      pscan(0) {
     init_mutex(mutex);
     avail.init(0);
     space.init(0);
@@ -2663,6 +2668,21 @@ public:
     destroy_mutex(mutex);
   }
   void setQuota(int64_t q) {quota=q;}
+
+  // Main thread: it starts to consume the large file fi
+  void setCurrent(unsigned fi) {
+    lock(mutex);
+    current=fi;
+    release(mutex);
+  }
+
+  // Reader thread: is the main thread consuming file fi?
+  bool isCurrent(unsigned fi) {
+    lock(mutex);
+    const bool r=current==fi;
+    release(mutex);
+    return r;
+  }
 
   // Reader thread: append f, then wait while the queue is over quota
   void push(Frag* f) {
@@ -2708,6 +2728,370 @@ public:
   }
 };
 
+// Parallel scan of a large file.
+//
+// A reader finds the fragment boundaries with a hash that carries from one
+// byte to the next, so the scan of a file is serial: about 500 MB/s whatever
+// the number of processors. But nothing is carried across a boundary: the
+// hash, the prediction table and the counts start afresh with each fragment.
+// So the reader of a large file reads it in batches of several pieces, and
+// each piece is scanned by another thread as if a fragment began at its
+// first byte. That is a guess. The fragments of a piece are those of the
+// serial scan only from the first boundary that the piece shares with the
+// true sequence, the one that starts at the beginning of the file. The
+// reader follows the true sequence through the batch: where it ends a
+// fragment on a boundary that a piece found too, both scans go on from the
+// same byte in the same state, and the rest of the piece is taken as it is.
+// Until then, in general for a fragment or two, the reader scans by itself,
+// unless the bytes it is at are those of a fragment of the piece: the scan
+// of equal bytes gives equal fragments. Nothing is taken that was not
+// proven equal, so the fragments, their order and the archive are those of
+// the serial scan.
+
+// Scan one fragment of base[pos..end-1] as readThread() does and return
+// it, ready for the queue. If the data runs out before a boundary, the
+// fragment is the last one of the file if final, else it goes on in the
+// next batch: return 0.
+static Frag* scanFrag(const unsigned char* base, int64_t pos, int64_t end,
+                      bool final, unsigned maxfrag, unsigned minfrag,
+                      unsigned hmin) {
+  assert(pos<=end);
+  unsigned sz=0;  // fragment size
+  unsigned hits=0;  // correct prediction count
+  int c1=0;  // previous byte
+  unsigned h=0;  // rolling hash for finding fragment boundaries
+  unsigned char o1[256]={0};  // order 1 context -> predicted byte
+  const unsigned char* q=base+pos;
+  const unsigned char* qend=base+end;
+  if (qend-q>int64_t(maxfrag)) qend=q+maxfrag;
+  bool boundary=false;
+  while (q<qend) {
+    const int c=*q++;
+    const unsigned hit=(c==o1[c1]);
+    h=(h+c+1)*(271828182u+hit*42331083u);
+    hits+=hit;
+    o1[c1]=c;
+    c1=c;
+    ++sz;
+    if (h<hmin && sz>=minfrag) {
+      boundary=true;
+      break;
+    }
+  }
+  const bool cut=boundary || sz>=maxfrag;
+  if (!cut && !final) return 0;
+  Frag* f=Frag::alloc(sz);
+  memcpy(f->data(), base+pos, sz);
+  f->hits=hits;
+  f->last=!cut;
+  memcpy(f->o1, o1, 256);
+  libzpaq::SHA1 sha1;
+  sha1.write(f->data(), sz);
+  memcpy(f->sha1, sha1.result(), 20);
+  return f;
+}
+
+// A fragment found in a batch
+struct FragAt {
+  int64_t start;  // offset in the batch
+  Frag* frag;     // 0 once queued
+};
+
+// One piece of a batch
+struct ScanTask {
+  const unsigned char* base;  // the batch
+  int64_t from;   // scan as if a fragment began here
+  int64_t limit;  // stop after the fragment that reaches it
+  int64_t end;    // end of the data of the batch
+  bool final;     // end is the end of the file
+  unsigned maxfrag, minfrag, hmin;  // fragmentation parameters
+  vector<FragAt> out;  // fragments found, each starting where the
+                       // previous one ends
+
+  // Free the fragments that were not queued
+  void clear() {
+    for (size_t i=0; i<out.size(); ++i) free(out[i].frag);
+    out.clear();
+  }
+
+  void scan() {
+    clear();
+    for (int64_t pos=from; pos<limit;) {
+      FragAt a;
+      a.start=pos;
+      a.frag=scanFrag(base, pos, end, final, maxfrag, minfrag, hmin);
+      if (!a.frag) break;
+      out.push_back(a);
+      if (a.frag->last) break;
+      pos+=a.frag->sz;
+    }
+  }
+};
+
+// Threads that scan the pieces of a batch
+class ScanPool {
+  Mutex mutex;        // protects the fields below
+  Semaphore work;     // one count per queued task, or per thread to end
+  Semaphore idle;     // signaled when wait() is waiting and all is done
+  vector<ScanTask*> queue;  // tasks not started
+  unsigned pending;   // tasks not finished
+  bool waiting;       // wait() is blocked
+  bool quit;          // the threads end
+  vector<ThreadID> tid;
+  static ThreadReturn thread(void* arg) {
+    ScanPool& pool=*(ScanPool*)arg;
+    try {
+      while (true) {
+        pool.work.wait();
+        lock(pool.mutex);
+        if (pool.queue.empty()) {
+          const bool q=pool.quit;
+          release(pool.mutex);
+          if (q) break;
+          continue;
+        }
+        ScanTask* t=pool.queue.back();
+        pool.queue.pop_back();
+        release(pool.mutex);
+        t->scan();
+        lock(pool.mutex);
+        if (--pool.pending==0 && pool.waiting) {
+          pool.waiting=false;
+          pool.idle.signal();
+        }
+        release(pool.mutex);
+      }
+    }
+    catch (std::exception& e) {
+      fflush(stdout);
+      fprintf(stderr, "scan: %s\n", e.what());
+      exit(1);
+    }
+    return 0;
+  }
+public:
+  ScanPool(): pending(0), waiting(false), quit(false) {
+    init_mutex(mutex);
+    work.init(0);
+    idle.init(0);
+  }
+  ~ScanPool() {  // nothing queued or running
+    lock(mutex);
+    quit=true;
+    release(mutex);
+    for (unsigned i=0; i<tid.size(); ++i) work.signal();
+    for (unsigned i=0; i<tid.size(); ++i) join(tid[i]);
+    idle.destroy();
+    work.destroy();
+    destroy_mutex(mutex);
+  }
+  void start(unsigned n) {
+    tid.resize(n);
+    for (unsigned i=0; i<n; ++i) run(tid[i], thread, this);
+  }
+  void submit(ScanTask* t) {
+    lock(mutex);
+    queue.push_back(t);
+    ++pending;
+    release(mutex);
+    work.signal();
+  }
+  void wait() {  // until every task submitted is done
+    lock(mutex);
+    const bool w=pending>0;
+    if (w) waiting=true;
+    release(mutex);
+    if (w) idle.wait();
+  }
+};
+
+// What the readers share to scan large files in parallel. One reader at a
+// time uses it: the one whose file add() is consuming.
+struct ParallelScan {
+  ScanPool pool;
+  unsigned pieces;   // pieces in a batch and threads in pool, less than 2
+                     // if large files are scanned as the others
+  int64_t piece;     // size of a piece
+  int64_t minsize;   // smallest file scanned in parallel
+  unsigned char* buf[2];  // two batches: one is read while the other is
+                          // scanned. Each has room before its data for the
+                          // fragment left open by the batch before.
+  vector<ScanTask> task[2];
+  unsigned ntask[2];  // tasks in use
+
+  // For add() with the given number of threads and largest fragment: one
+  // piece per thread up to 16, of 4 MB or 8 times the largest fragment if
+  // that is more, in batches of at most 64 MB
+  ParallelScan(int threads, unsigned maxfrag):
+      pieces(threads>0 ? threads : 1), piece(int64_t(maxfrag)*8) {
+    const int64_t PIECE=4<<20, BATCH=64<<20;
+    if (piece<PIECE) piece=PIECE;
+    if (pieces>16) pieces=16;
+    if (pieces*piece>BATCH) pieces=BATCH/piece;
+    minsize=piece*2;
+    buf[0]=buf[1]=0;
+    ntask[0]=ntask[1]=0;
+  }
+  ~ParallelScan() {
+    for (int i=0; i<2; ++i) {
+      for (size_t j=0; j<task[i].size(); ++j) task[i][j].clear();
+      free(buf[i]);
+    }
+  }
+
+  // Allocate two batches of n bytes and start the threads at first use
+  void start(int64_t n) {
+    if (buf[0]) return;
+    for (int i=0; i<2; ++i) {
+      buf[i]=(unsigned char*)malloc(n);
+      if (!buf[i]) throw std::bad_alloc();
+      task[i].resize(pieces);
+    }
+    pool.start(pieces);
+  }
+
+  // Scan the pieces of buf[b][from..end-1]
+  void submit(int b, int64_t from, int64_t end, bool final,
+              unsigned maxfrag, unsigned minfrag, unsigned hmin) {
+    unsigned n=0;
+    for (int64_t pos=from; pos<end; pos+=piece) {
+      assert(n<pieces);
+      ScanTask& t=task[b][n++];
+      t.base=buf[b];
+      t.from=pos;
+      t.limit=pos+piece<end ? pos+piece : end;
+      t.end=end;
+      t.final=final;
+      t.maxfrag=maxfrag;
+      t.minfrag=minfrag;
+      t.hmin=hmin;
+    }
+    ntask[b]=n;
+    for (unsigned i=0; i<n; ++i) pool.submit(&task[b][i]);
+  }
+
+  // Do not scan the pieces of buf[b]: the reader scans it alone
+  void skip(int b) {ntask[b]=0;}
+};
+
+// Read the rest of a large file, from a fragment boundary, and queue its
+// fragments up to the last one. left[0..nleft-1] was read already.
+static void readParallel(ReadJob& job, FP in, const char* left, int nleft) {
+  ParallelScan& t=*job.pscan;
+  const int64_t room=job.maxfrag;  // before the data of a batch
+  const int64_t bsize=t.piece*t.pieces;  // data of a batch
+  assert(nleft>=0 && nleft<bsize);
+  t.start(room+bsize);
+  int64_t end[2]={0};      // end of the data of each batch
+  bool final[2]={false};   // it is the end of the file
+  int cur=0;               // batch being scanned
+
+  // Some data never proves a guess right, such as a short pattern repeated
+  // without a boundary: there the boundaries only depend on where the scan
+  // started. Then the threads work for nothing and slow the reader down. After a batch taken for
+  // less than half from its pieces, the next 1, 2, then 4 batches are
+  // not scanned in pieces, until a batch is taken for half or more.
+  int penalty=0;           // batches to skip after the next bad one
+  int skip=0;              // batches still to skip
+
+  // First batch: starts on a boundary
+  memcpy(t.buf[0]+room, left, nleft);
+  int64_t n=fread(t.buf[0]+room+nleft, 1, bsize-nleft, in);
+  end[0]=room+nleft+n;
+  final[0]=n<bsize-nleft;
+  t.submit(0, room, end[0], final[0], job.maxfrag, job.minfrag, job.hmin);
+  int64_t pos=room;  // the next fragment of the file starts here
+  while (true) {
+
+    // Read the next batch while the current one is scanned, then have it
+    // scanned while the fragments of the current one are queued
+    const int nxt=1-cur;
+    if (!final[cur]) {
+      n=fread(t.buf[nxt]+room, 1, bsize, in);
+      end[nxt]=room+n;
+      final[nxt]=n<bsize;
+    }
+    t.pool.wait();
+    if (!final[cur]) {
+      if (skip>0) --skip, t.skip(nxt);
+      else t.submit(nxt, room, end[nxt], final[nxt],
+                    job.maxfrag, job.minfrag, job.hmin);
+    }
+
+    // Follow the true sequence through the current batch
+    const unsigned char* base=t.buf[cur];
+    bool last=false;  // queued the last fragment of the file
+    int64_t taken=0;  // bytes of the fragments taken from the pieces
+    while (!last) {
+      Frag* f=0;  // next fragment of the file
+
+      // Look at the fragments of the piece that pos is in: i is the first
+      // one that does not start before pos
+      if (t.ntask[cur]>0) {
+        size_t k=pos<room ? 0 : (pos-room)/t.piece;
+        if (k>=t.ntask[cur]) k=t.ntask[cur]-1;
+        vector<FragAt>& v=t.task[cur][k].out;
+        size_t i=0, hi=v.size();
+        while (i<hi) {
+          const size_t mid=(i+hi)/2;
+          if (v[mid].start<pos) i=mid+1;
+          else hi=mid;
+        }
+
+        // It starts at pos: the same scan from the same byte. Take it.
+        if (i<v.size() && v[i].start==pos && v[i].frag) {
+          f=v[i].frag;
+          v[i].frag=0;
+        }
+
+        // Else a fragment that ends on a boundary is the result of the
+        // scan of its bytes, wherever they are: if the same bytes follow
+        // pos, the fragment there is a copy of it. This is how a run of
+        // equal bytes is followed, where the boundaries of a piece never
+        // meet those of the file.
+        else {
+          for (int j=0; j<2 && !f; ++j) {
+            if (j ? i==0 : i>=v.size()) continue;
+            const FragAt& a=v[i-j];
+            if (a.frag && !a.frag->last && pos+a.frag->sz<=end[cur]
+                && !memcmp(base+pos, base+a.start, a.frag->sz)) {
+              f=Frag::alloc(a.frag->sz);
+              memcpy(f->data(), a.frag->data(), f->sz);
+              f->hits=a.frag->hits;
+              memcpy(f->sha1, a.frag->sha1, 20);
+              memcpy(f->o1, a.frag->o1, 256);
+            }
+          }
+        }
+        if (f) taken+=f->sz;
+      }
+
+      // Nothing proven: scan one fragment
+      if (!f) {
+        f=scanFrag(base, pos, end[cur], final[cur],
+                   job.maxfrag, job.minfrag, job.hmin);
+        if (!f) break;  // goes on in the next batch
+      }
+      pos+=f->sz;
+      last=f->last;
+      job.push(f);
+    }
+    if (last) break;
+    assert(!final[cur]);
+    if (t.ntask[cur]>0) {
+      if (taken*2>=end[cur]-room) penalty=0;
+      else skip+=penalty=penalty<1 ? 1 : penalty<4 ? penalty*2 : 4;
+    }
+
+    // Put the open fragment just before the data of the next batch
+    const int64_t carry=end[cur]-pos;
+    assert(carry>=0 && carry<=room);
+    memcpy(t.buf[nxt]+room-carry, base+pos, carry);
+    pos=room-carry;
+    cur=nxt;
+  }
+}
+
 // Read the files of a ReadJob and queue their fragments
 ThreadReturn readThread(void* arg) {
   ReadJob& job=*(ReadJob*)arg;
@@ -2732,7 +3116,20 @@ ThreadReturn readThread(void* arg) {
       }
       int bufptr=0, buflen=0;  // read pointer and limit
       bool eof=false;  // a short read was seen: nothing more to read
+      const ParallelScan* const pscan=job.pscan;
+      const bool large=pscan && pscan->pieces>1
+          && p->second.size>=pscan->minsize;
+      int64_t scanned=0;  // bytes queued
       while (true) {  // for each fragment
+
+        // The main thread is consuming this large file: scan the rest of
+        // it in parallel. Read ahead of the main thread, the reader waits
+        // for room in its queue, and the other threads have work.
+        if (large && !eof && p->second.size-scanned>=pscan->minsize
+            && job.isCurrent(job.files[k])) {
+          readParallel(job, in, &buf[0]+bufptr, buflen-bufptr);
+          break;
+        }
         unsigned sz=0;  // fragment size
         unsigned hits=0;  // correct prediction count
         int c=EOF;  // current byte
@@ -2788,6 +3185,7 @@ ThreadReturn readThread(void* arg) {
         assert(sha1.usize()==sz);
         memcpy(f->sha1, sha1.result(), 20);
         job.push(f);
+        scanned+=sz;
         if (c==EOF) break;
       }
       fclose(in);
@@ -3067,6 +3465,7 @@ int Jidac::add() {
   if (nreaders>32) nreaders=32;
   if (nreaders>vf.size()) nreaders=vf.size();
   ReadJob* readers=new ReadJob[nreaders];
+  ParallelScan* pscan=new ParallelScan(threads, MAX_FRAGMENT);
   vector<ThreadID> rtid(nreaders);
   vector<unsigned char> owner(vf.size());  // reader of each file
   {
@@ -3086,6 +3485,7 @@ int Jidac::add() {
       readers[k].maxfrag=MAX_FRAGMENT;
       readers[k].minfrag=MIN_FRAGMENT;
       readers[k].hmin=fragment<=22 ? 1u<<(22-fragment) : 0;
+      readers[k].pscan=pscan;
       readers[k].setQuota(quota);
       run(rtid[k], readThread, &readers[k]);
     }
@@ -3098,6 +3498,8 @@ int Jidac::add() {
     if (fi<vf.size()) {
       assert(vf[fi]->second.ptr.size()==0);
       rd=&readers[owner[fi]];
+      if (pscan->pieces>1 && vf[fi]->second.size>=pscan->minsize)
+        rd->setCurrent(fi);
     }
 
     // Read fragments
@@ -3287,6 +3689,7 @@ int Jidac::add() {
   // Wait for jobs to finish
   for (unsigned k=0; k<nreaders; ++k) join(rtid[k]);
   delete[] readers;
+  delete pscan;
   job.write(sb, 0, "");  // signal end of input
   for (unsigned i=0; i<tid.size(); ++i) join(tid[i]);
   join(wid);

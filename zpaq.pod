@@ -689,6 +689,12 @@ uses the number of processor cores, except not more than 2 when when zpaq
 is compiled to 32-bit code. Selecting fewer threads will reduce memory
 usage but run slower. Selecting more threads than cores does not help.
 
+C<add> also reads and splits the input files with up to I<N> threads
+(at most 32), each one reading its own files. A file of 8 MiB or more
+is split by up to 16 more threads, in batches of 4 MiB per thread,
+which takes about 260 MB of memory with 16 threads. The fragments
+do not depend on the number of threads.
+
 =item -to I<name>...
 
 With C<add> and C<list> rename external I<files> to respective
