@@ -115,30 +115,34 @@ takes 1.7 s instead of 20.0 s (×11.8). The archives have the same size, and
 
 ### Raspberry Pi 5
 
-The same data on a Raspberry Pi 5 (Cortex-A76, 4 cores, 8 GB, Debian 13,
-GCC 14.2, `-O3 -march=native`), 4 threads. Here the fork before the ARM work
-(7.16 as of commit `2a4e87b`, already up to 25 % faster than 7.15 on ARM) is
-compared with the current one, which adds the AArch64 JIT, NEON and the ARMv8
-Crypto Extension.
+The same data and the same comparison on a Raspberry Pi 5 (Cortex-A76, 4
+cores, 8 GB, Debian 13, GCC 14.2, `-O3 -march=native -mtune=native`), 4
+threads. zpaq 7.15 has a JIT compiler for x86 only, so it is built with
+`-DNOJIT` and runs its interpreter. The fork adds an AArch64 JIT, NEON and the
+ARMv8 Crypto Extension.
 
-| Method | Operation | `2a4e87b` | Fork    | Speed-up |
-|--------|-----------|----------:|--------:|---------:|
-| `-m1`  | add       |    9.3 s  |   9.2 s |    ×1.00 |
-|        | extract   |   18.2 s  |   1.9 s |    ×9.53 |
-| `-m2`  | add       |   70.6 s  |  70.3 s |    ×1.00 |
-|        | extract   |   19.6 s  |   2.2 s |    ×9.08 |
-| `-m3`  | add       |   95.4 s  |  85.5 s |    ×1.11 |
-|        | extract   |   72.0 s  |  44.5 s |    ×1.62 |
-| `-m4`  | add       |  239.4 s  | 176.4 s |    ×1.36 |
-|        | extract   |  246.3 s  | 181.1 s |    ×1.36 |
-| `-m5`  | add       |  846.1 s  | 553.7 s |    ×1.53 |
-|        | extract   |  839.5 s  | 553.3 s |    ×1.52 |
+| Method | Operation | 7.15    | Fork    | Speed-up |
+|--------|-----------|--------:|--------:|---------:|
+| `-m1`  | add       |  11.6 s |   9.2 s |    ×1.27 |
+|        | extract   |  18.1 s |   1.9 s |    ×9.39 |
+| `-m2`  | add       |  78.8 s |  70.4 s |    ×1.12 |
+|        | extract   |  19.5 s |   2.2 s |    ×9.08 |
+| `-m3`  | add       |  98.4 s |  85.3 s |    ×1.15 |
+|        | extract   |  68.7 s |  44.4 s |    ×1.55 |
+| `-m4`  | add       | 247.9 s | 175.2 s |    ×1.41 |
+|        | extract   | 254.9 s | 179.9 s |    ×1.42 |
+| `-m5`  | add       | 948.4 s | 551.2 s |    ×1.72 |
+|        | extract   | 954.4 s | 558.1 s |    ×1.71 |
 
 Best of two rounds, the two versions taking turns; the rounds agreed within
-1.5 %. The archives have the same size and each version extracts the archives
-of the other. The Pi was overclocked to 3.0 GHz, with a fan, and ran at that
-frequency the whole time, at 70 °C at most. Compressing with `-m1` and `-m2` is
-bound by memory, where the ARM code brings nothing.
+1 %, or 0.1 s for the shortest times. The archives have the same size and each
+version extracts the archives of the other. The Pi was overclocked to 3.0 GHz,
+with a fan; it was never throttled and reached 65 °C at most.
+
+With a single file, a 3.2 GB tar of system files, `add -m1` takes 47.9 s
+instead of 61.4 s (×1.28): the four cores are already busy compressing, so
+fragmenting the file with several threads brings nothing more. Adding the file
+again with `-force` takes 3.4 s instead of 24.1 s (×7.2).
 
 ## Building
 
