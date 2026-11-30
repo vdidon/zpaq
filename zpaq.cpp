@@ -410,6 +410,128 @@ typedef HANDLE FP;
 const FP FPNULL=INVALID_HANDLE_VALUE;
 typedef enum {RB, WB, RBPLUS, WBPLUS} MODE;  // fopen modes
 
+// Error code of the last failed ReadFile() in this thread, or 0.
+// End of file is not a failure: ReadFile() then reads 0 bytes.
+static thread_local DWORD lastReadError=0;
+
+// Return true if filename (UTF-8 with /) names a disk or a volume and
+// nothing in it: //./C:, //./PhysicalDrive0, //?/Volume{...} or
+// //?/GLOBALROOT/Device/HarddiskVolumeShadowCopy1 (\ given as /).
+bool isDeviceName(const char* filename) {
+  const char* p=filename;
+  if (p[0]!='/' || p[1]!='/' || (p[2]!='.' && p[2]!='?') || p[3]!='/')
+    return false;
+  p+=4;
+  if (!_strnicmp(p, "GLOBALROOT/Device/", 18)) p+=18;
+  return *p && !strpbrk(p, "/*?");
+}
+
+// Return the size of the disk or volume open as h, or -1 if h is not one
+int64_t diskSize(HANDLE h) {
+  GET_LENGTH_INFORMATION li;
+  DWORD r=0;
+  if (!DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &li,
+                       sizeof(li), &r, NULL))
+    return -1;
+  return li.Length.QuadPart;
+}
+
+// A disk or a volume opened by fopen(filename, RB). Windows reads one
+// only by whole sectors, at a multiple of the sector size from the
+// start, into an aligned buffer. So fread() reads it in steps of
+// BUFSIZE into such a buffer and copies from there. Reads are
+// sequential from the start, and the size is a multiple of the sector
+// size: only the last read is shorter than BUFSIZE.
+struct DiskReader {
+  enum {BUFSIZE=1<<20};
+  int64_t size;    // bytes in the device
+  int64_t pos;     // offset of buf in the device
+  char* buf;       // BUFSIZE bytes, page aligned
+  DWORD len, ptr;  // bytes in buf, next one to copy
+};
+
+// The disks open for reading, by handle. A thread uses the DiskReader of
+// the handles it opened only, so the lock protects the map, not them.
+static struct DiskTable {
+  CRITICAL_SECTION cs;
+  std::map<HANDLE, DiskReader> m;
+  volatile LONG n;  // m.size(), read without the lock
+  DiskTable(): n(0) {InitializeCriticalSection(&cs);}
+} disks;
+
+// Read h through a DiskReader if it is a disk or a volume
+static void openDisk(HANDLE h) {
+  const int64_t size=diskSize(h);
+  if (size<0) return;
+  DWORD r=0;  // a volume: read its end beyond the file system too
+  DeviceIoControl(h, FSCTL_ALLOW_EXTENDED_DASD_IO, NULL, 0, NULL, 0, &r,
+                  NULL);
+  char* buf=(char*)VirtualAlloc(NULL, DiskReader::BUFSIZE,
+                                MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
+  if (!buf) throw std::bad_alloc();
+  EnterCriticalSection(&disks.cs);
+  DiskReader& d=disks.m[h];
+  d.size=size, d.pos=0, d.buf=buf, d.len=d.ptr=0;
+  InterlockedExchange(&disks.n, disks.m.size());
+  LeaveCriticalSection(&disks.cs);
+}
+
+// Return the DiskReader of h, or 0 if h is not a disk
+static DiskReader* findDisk(HANDLE h) {
+  if (!InterlockedCompareExchange(&disks.n, 0, 0)) return 0;
+  EnterCriticalSection(&disks.cs);
+  std::map<HANDLE, DiskReader>::iterator i=disks.m.find(h);
+  DiskReader* d=i==disks.m.end() ? 0 : &i->second;
+  LeaveCriticalSection(&disks.cs);
+  return d;
+}
+
+// Forget h if it is a disk
+static void closeDisk(HANDLE h) {
+  if (!InterlockedCompareExchange(&disks.n, 0, 0)) return;
+  EnterCriticalSection(&disks.cs);
+  std::map<HANDLE, DiskReader>::iterator i=disks.m.find(h);
+  if (i!=disks.m.end()) {
+    VirtualFree(i->second.buf, 0, MEM_RELEASE);
+    disks.m.erase(i);
+    InterlockedExchange(&disks.n, disks.m.size());
+  }
+  LeaveCriticalSection(&disks.cs);
+}
+
+// Read up to n bytes of the disk d, open as h, into p. Return the
+// number of bytes read: less than n only at the end or after an error.
+static size_t readDisk(DiskReader& d, HANDLE h, char* p, size_t n) {
+  size_t done=0;
+  while (done<n) {
+    if (d.ptr==d.len) {
+      d.pos+=d.len;
+      d.ptr=d.len=0;
+      int64_t want=d.size-d.pos;
+      if (want<=0) break;
+      if (want>DiskReader::BUFSIZE) want=DiskReader::BUFSIZE;
+      // A shadow copy leaves the buffer as it is where the volume was
+      // free when it was taken: read zeros there, not the previous data
+      memset(d.buf, 0, want);
+      DWORD r=0;
+      if (!ReadFile(h, d.buf, DWORD(want), &r, NULL)) {
+        lastReadError=GetLastError();
+        d.size=d.pos;  // read no further
+        break;
+      }
+      if (r<want) d.size=d.pos+r;  // ended early: the next read would
+      if (r==0) break;               // not be aligned
+      d.len=r;
+    }
+    size_t k=d.len-d.ptr;
+    if (k>n-done) k=n-done;
+    memcpy(p+done, d.buf+d.ptr, k);
+    d.ptr+=k;
+    done+=k;
+  }
+  return done;
+}
+
 // Open file. Only modes "rb", "wb", "rb+" and "wb+" are supported.
 FP fopen(const char* filename, MODE mode) {
   assert(filename);
@@ -422,21 +544,25 @@ FP fopen(const char* filename, MODE mode) {
   if (mode==RB) share|=FILE_SHARE_WRITE|FILE_SHARE_DELETE;
   DWORD flags=FILE_ATTRIBUTE_NORMAL;
   if (mode==RB) flags|=FILE_FLAG_SEQUENTIAL_SCAN;  // hint for read-ahead
-  return CreateFile(utow(filename).c_str(), access, share,
-                    NULL, disp, flags, NULL);
+  HANDLE h=CreateFile(utow(filename).c_str(), access, share,
+                      NULL, disp, flags, NULL);
+  if (h!=INVALID_HANDLE_VALUE && mode==RB && isDeviceName(filename))
+    openDisk(h);
+  return h;
 }
 
 // Close file
 int fclose(FP fp) {
+  closeDisk(fp);
   return CloseHandle(fp) ? 0 : EOF;
 }
 
-// Error code of the last failed ReadFile() in this thread, or 0.
-// End of file is not a failure: ReadFile() then reads 0 bytes.
-static thread_local DWORD lastReadError=0;
-
 // Read nobj objects of size size into ptr. Return number of objects read.
 size_t fread(void* ptr, size_t size, size_t nobj, FP fp) {
+  if (DiskReader* d=findDisk(fp)) {
+    const size_t r=readDisk(*d, fp, (char*)ptr, size*nobj);
+    return size>1 ? r/size : r;
+  }
   DWORD r=0;
   if (!ReadFile(fp, ptr, size*nobj, &r, NULL)) {
     const DWORD e=GetLastError();
@@ -496,6 +622,16 @@ bool exists(string filename) {
 #else
   return GetFileAttributes(utow(filename.c_str()).c_str())
          !=INVALID_FILE_ATTRIBUTES;
+#endif
+}
+
+// Return true if filename (UTF-8) is a disk or a volume, not a file
+bool isdevice(const string& filename) {
+#ifdef unix
+  struct stat sb;
+  return !stat(filename.c_str(), &sb) && S_ISBLK(sb.st_mode);
+#else
+  return isDeviceName(filename.c_str());
 #endif
 }
 
@@ -1198,6 +1334,7 @@ private:
   vector<HT> ht;            // list of fragments
   DTMap dt;                 // set of files in archive
   DTMap edt;                // set of external files to add or compare
+  std::set<string> devices; // disks and volumes in edt, read whole
   vector<Block> block;      // list of data blocks to extract
   vector<VER> ver;          // version info
 
@@ -1211,7 +1348,7 @@ private:
   string rename(string name);           // rename from -to
   int64_t read_archive(const char* arc, int *errors=0);  // read arc
   bool isselected(const char* filename, bool rn=false);// files, -only, -not
-  void scandir(string filename);        // scan dirs to dt
+  void scandir(string filename, bool top=true);  // scan dirs to dt
   void scanstreams();                   // add streams queued by scandir
 #ifndef unix
   vector<StreamScan> streamq;           // files to scan for streams
@@ -1977,9 +2114,10 @@ void Jidac::scanstreams() {
 
 // Insert external filename (UTF-8 with "/") into dt if selected
 // by files, onlyfiles, and notfiles. If filename
-// is a directory then also insert its contents.
+// is a directory then also insert its contents. top: filename was given
+// by the user, not found in a directory.
 // In Windows, filename might have wildcards like "file.*" or "dir/*"
-void Jidac::scandir(string filename) {
+void Jidac::scandir(string filename, bool top) {
 
   // Don't scan diretories excluded by -not or --exclude
   for (unsigned i=0; i<notfiles.size(); ++i)
@@ -1998,6 +2136,16 @@ void Jidac::scandir(string filename) {
       addfile(filename, decimal_time(sb.st_mtime), sb.st_size,
               'u'+(sb.st_mode<<8));
 
+    // A disk or a partition named as such (not found in a directory):
+    // one file, read whole each time
+    if (top && S_ISBLK(sb.st_mode)) {
+      const int fd=open(filename.c_str(), O_RDONLY);
+      const off_t size=fd<0 ? -1 : lseek(fd, 0, SEEK_END);
+      if (size<0) perror(filename.c_str());
+      else addfile(filename, date, size, 0), devices.insert(filename);
+      if (fd>=0) ::close(fd);
+    }
+
     // Traverse directory
     if (S_ISDIR(sb.st_mode)) {
       addfile(filename=="/" ? "/" : filename+"/", decimal_time(sb.st_mtime),
@@ -2009,7 +2157,7 @@ void Jidac::scandir(string filename) {
             string s=filename;
             if (s!="/") s+="/";
             s+=dp->d_name;
-            scandir(s);
+            scandir(s, false);
           }
         }
         closedir(dirp);
@@ -2022,6 +2170,26 @@ void Jidac::scandir(string filename) {
     perror(filename.c_str());
 
 #else  // Windows: expand wildcards in filename
+
+  // A disk or a volume: one file, read whole each time
+  if (isDeviceName(filename.c_str())) {
+    HANDLE h=CreateFile(utow(filename.c_str()).c_str(), GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, 0, NULL);
+    if (h==INVALID_HANDLE_VALUE) {
+      printerr(filename.c_str());
+      return;
+    }
+    const int64_t size=diskSize(h);
+    CloseHandle(h);
+    if (size<0) {
+      fflush(stdout);
+      printUTF8(filename.c_str(), stderr);
+      fprintf(stderr, ": not a disk or a volume\n");
+    }
+    else addfile(filename, date, size, 0), devices.insert(filename);
+    return;
+  }
 
   string t=filename;
   if (t.size()>0 && t[t.size()-1]=='/') t+="*";
@@ -3321,7 +3489,7 @@ int Jidac::add() {
     DTMap::iterator a=dt.find(rename(p->first));
     if (a!=dt.end()) a->second.data=1;  // keep
     if (p->second.date && p->first!="" && p->first[p->first.size()-1]!='/'
-        && (force || a==dt.end()
+        && (force || a==dt.end() || devices.count(p->first)
             || p->second.date!=a->second.date
             || p->second.size!=a->second.size)) {
       total_size+=p->second.size;
@@ -4368,12 +4536,20 @@ int Jidac::extract() {
   // Skip existing output files. If force then skip only if equal
   // and set date and attributes.
   ExtractJob job(*this);
-  int total_files=0, skipped=0;
+  int total_files=0, skipped=0, refused=0;
   for (DTMap::iterator p=dt.begin(); p!=dt.end(); ++p) {
     p->second.data=-1;  // skip
     if (p->second.date && p->first!="") {
       const string fn=rename(p->first);
       const bool isdir=p->first[p->first.size()-1]=='/';
+      if (!repack && !dotest && !isdir && isdevice(fn)) {  // a disk image
+        fflush(stdout);
+        printUTF8(fn.c_str(), stderr);
+        fprintf(stderr, ": a disk or a volume, not overwritten"
+                " (extract it to a file with -to)\n");
+        ++refused;
+        continue;
+      }
       if (!repack && !dotest && force && !isdir && equal(p, fn.c_str())) {
         if (summary<=0) {  // identical
           printf("= ");
@@ -4674,7 +4850,7 @@ int Jidac::extract() {
         extracted-errors, extracted, errors, job.maxMemory/1000000,
         int(tid.size()));
   }
-  return errors>0;
+  return errors>0 || refused>0;
 }
 
 /////////////////////////////// list //////////////////////////////////

@@ -98,6 +98,18 @@ Hard links are followed as if they were ordinary files. Special file types
 such as devices, named pipes, and named sockets are not saved.
 The 64 bit Windows version will save alternate data streams.
 
+A disk or a volume named in I<files> is saved whole, as one file of its
+size in bytes with no date or attributes, and read again at each update:
+in Windows C<\\.\C:>, C<\\.\PhysicalDrive>I<N>, C<\\?\Volume{>I<guid>C<}>
+or a shadow copy, C<\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy>I<N>
+(this needs administrator rights); in Unix/Linux a block device such as
+C</dev/sdb> or C</dev/sdb1> (not one found in a directory). The disk may
+be mounted or not. All its sectors are read, free space included, and
+only the fragments that changed since the last update are stored. A
+volume written to while it is read gives an inconsistent image: in
+Windows, read a shadow copy of it instead, and give it a fixed name with
+C<-to>, since a shadow copy has a new device name each time.
+
 If any file cannot be read (e.g. permission denied), then it is skipped and
 a warning is reported. However, other files are still added and the update
 is still valid.
@@ -140,6 +152,9 @@ then it is not extracted.
 
 Existing files are skipped without being overwritten. (Use C<-force>
 to overwrite).
+A disk or a volume is never written to: a saved disk image is extracted
+to a file named with C<-to>, for example
+C<zpaq extract backup.zpaq \\.\C: -to C.img>.
 
 As files are extracted, the fragment SHA-1 hashes are computed and compared
 with the stored hashes. The program reports an error in case of mismatches.

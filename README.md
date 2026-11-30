@@ -22,6 +22,20 @@ zpaq list backup.zpaq
 zpaq extract backup.zpaq ~/projects -to restored -until 3
 ```
 
+A disk or a volume named on the command line is saved whole, as one file,
+and each update stores only the fragments that changed. In Windows, as
+administrator, read a shadow copy of a mounted volume so that the image is
+consistent, and give it a fixed name with `-to` (a shadow copy has a new
+device name each time):
+
+```powershell
+$s = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{Volume='C:\'}
+$c = Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $s.ShadowID
+zpaq add D:\backup\c.zpaq $c.DeviceObject -to C.img
+$c | Remove-CimInstance
+zpaq extract D:\backup\c.zpaq C.img -to E:\restore\C.img
+```
+
 Run `zpaq` without arguments for a summary of the commands and options.
 [`zpaq.pod`](zpaq.pod) is the full manual (`pod2man zpaq.pod > zpaq.1`).
 
@@ -70,6 +84,12 @@ the original code.
 - `--exclude=P|P...` skips names at any depth, unlike `-not`, which is
   anchored at the start of the path. Excluded directories are not scanned.
 - `-noads` (Windows) skips alternate data streams.
+- Disk images: `add` saves a disk or a volume named on the command line as
+  one file of its full size, free space included: `\\.\C:`,
+  `\\.\PhysicalDrive1`, `\\?\Volume{...}` or a shadow copy
+  (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3`) in Windows, a block
+  device such as `/dev/sdb` in Linux. It is read again at each update,
+  mounted or not. `extract` writes it to a file only, never back to a disk.
 - Read errors on the archive are reported instead of being taken for its end.
 - The Makefile builds on Windows with MinGW-w64, and `make check` round-trips
   data with long and far LZ77 matches.
