@@ -780,6 +780,14 @@ public:
     }
     release(mutex);
   }
+
+  // Forget the directories created, which may have been deleted since:
+  // zpaq serve calls it before each job
+  void clear() {
+    lock(mutex);
+    dirs.clear();
+    release(mutex);
+  }
 } dirCache;
 
 // Create directories as needed. For example if path="/tmp/foo/bar"
@@ -5365,6 +5373,7 @@ ThreadReturn serveJobThread(void* arg) {
   Jidac& jd=*(Jidac*)arg;
   ServeState& s=*jd.sv;
   string status="ok";
+  dirCache.clear();
   try {
     jd.extractFiles();
   }
