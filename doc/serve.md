@@ -251,7 +251,8 @@ E	end	ok	201	0	0	734003200
 
 `extract` *version destination overwrite path...* starts a job in the
 background, then answers at once. In the `OK` line, *matches* is the
-number of files and directories selected.
+number of files and directories selected. The events of the job always
+come after this `OK`.
 
 - **Selection.** Each *path* is a file, or a directory ending with `/`
   that brings all its contents. Paths that do not exist at *version* are

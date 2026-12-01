@@ -5489,6 +5489,7 @@ int Jidac::serve() {
     string r;   // answer lines
     unsigned lines=0, matches=0;
     string err;
+    bool startJob=false;  // start the prepared job once OK is written
     try {
       if (cmd=="quit") break;
 
@@ -5718,7 +5719,7 @@ int Jidac::serve() {
         s.busy=true;
         s.joined=false;
         s.last=0;
-        run(s.tid, serveJobThread, this);
+        startJob=true;
       }
 
       else if (cmd=="cancel") {
@@ -5747,6 +5748,9 @@ int Jidac::serve() {
     fwrite(r.data(), 1, r.size(), s.out);
     fflush(s.out);
     release(s.mutex);
+
+    // The events of a job always follow its OK
+    if (startJob) run(s.tid, serveJobThread, this);
   }
 
   // quit or end of input: stop the job

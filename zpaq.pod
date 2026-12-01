@@ -295,7 +295,8 @@ C<E progress> I<done total> (bytes, at most 4 times per second, an
 estimate while a block is decompressed), C<E incomplete> I<path> for each
 file started but not finished (after a cancel or an error), and, at the
 end, C<E end> I<status files skipped errors bytes>, where I<status> is
-C<ok>, C<cancelled> or C<error> followed by a message.
+C<ok>, C<cancelled> or C<error> followed by a message. The events of a job
+always follow the C<OK> of the request that started it.
 
 F<doc/serve.md> in the source distribution has examples and a client in
 Python.
