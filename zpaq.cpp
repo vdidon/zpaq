@@ -5345,6 +5345,13 @@ int Jidac::serve() {
     return 2;
   }
   const int nver=int(ver.size())-1;
+
+  // Files in the streaming format (zpaq 6, -method s) were read into dt.
+  // Such an archive has one version.
+  for (DTMap::iterator p=dt.begin(); p!=dt.end(); ++p)
+    serveAdd(&s, p->first, 1, p->second);
+  dt.clear();
+
   for (SMap::iterator p=s.h.begin(); p!=s.h.end(); ++p) {
     for (size_t i=0; i<p->second.size(); ++i) {
       SEnt& e=p->second[i];
