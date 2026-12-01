@@ -71,6 +71,8 @@ Possible options:
 #include <set>
 #include <algorithm>
 #include <stdexcept>
+#include <chrono>
+#include <atomic>
 #include <fcntl.h>
 
 #ifndef DEBUG
@@ -1298,12 +1300,19 @@ struct FullDirInfo {
 
 class CompressJob;
 
+// State of zpaq serve, defined with serve()
+struct ServeState;
+void serveAdd(ServeState* s, const string& fn, int v, const DT& d);
+bool serveStopped(ServeState* s);
+void serveProgress(ServeState* s, int64_t done, int64_t total);
+
 // Do everything
 class Jidac {
 public:
   int doCommand(int argc, const char** argv);
   friend ThreadReturn decompressThread(void* arg);
   friend ThreadReturn testThread(void* arg);
+  friend ThreadReturn serveJobThread(void* arg);
   friend struct ExtractJob;
 private:
 
@@ -1348,6 +1357,13 @@ private:
   int add();                // add, return 1 if error else 0
   int extract();            // extract, return 1 if error else 0
   int list();               // list, return 0
+  int serve();              // answer requests on stdin/stdout
+  int extractFiles(int64_t sz=0);  // extract the files labeled in dt
+
+  // zpaq serve
+  ServeState* sv;           // history and output of serve(), else 0
+  unsigned xfiles, xskipped, xerrors, xrefused;  // extractFiles() results
+  int64_t xbytes;           // bytes written (or tested) by extractFiles()
   void usage();             // help
 
   // Support functions
@@ -1379,6 +1395,7 @@ void Jidac::usage() {
 "   a  add         Append files to archive if dates have changed.\n"
 "   x  extract     Extract most recent versions of files.\n"
 "   l  list        List or compare external files to archive by dates.\n"
+"      serve       Answer requests of a graphical interface (see zpaq.pod).\n"
 "Options:\n"
 "  -all [N]        Extract/list versions in N [4] digit directories.\n"
 "  --exclude=P|P   Exclude names matching any P at any depth, e.g. .venv|venv\n"
@@ -1388,6 +1405,7 @@ void Jidac::usage() {
 "  -index F        Extract: create index F for archive.\n"
 "                  Add: create suffix for archive indexed by F, update F.\n"
 "  -key X          Create or access encrypted archive with password X.\n"
+"                  -key - reads X from the first line of input.\n"
 "  -mN  -method N  Compress level N (0..5 = faster..better, default 1).\n"
 "  -noattributes   Ignore/don't save file attributes or permissions.\n"
 "  -noads          Don't save alternate data streams (Windows).\n"
@@ -1480,6 +1498,9 @@ int Jidac::doCommand(int argc, const char** argv) {
   threads=0; // 0 = auto-detect
   version=DEFAULT_VERSION;
   date=0;
+  sv=0;
+  xfiles=xskipped=xerrors=xrefused=0;
+  xbytes=0;
 
   printf("zpaq v" ZPAQ_VERSION " journaling archiver, compiled "
          __DATE__ "\n");
@@ -1499,10 +1520,11 @@ int Jidac::doCommand(int argc, const char** argv) {
   for (int i=1; i<argc; ++i) {
     const string opt=argv[i];  // read command
     if ((opt=="add" || opt=="extract" || opt=="list" || opt=="convert"
-         || opt=="a" || opt=="x" || opt=="l" || opt=="c")
+         || opt=="a" || opt=="x" || opt=="l" || opt=="c" || opt=="serve")
         && i<argc-1 && argv[i+1][0]!='-' && command==0) {
       command=opt[0];
       if (opt=="extract") command='x';
+      if (opt=="serve") command='S';
       archive=argv[++i];  // append ".zpaq" to archive if no extension
       const char* slash=strrchr(argv[i], '/');
       const char* dot=strrchr(slash ? slash : argv[i], '.');
@@ -1529,8 +1551,15 @@ int Jidac::doCommand(int argc, const char** argv) {
     else if (opt=="-fragment" && i<argc-1) fragment=atoi(argv[++i]);
     else if (opt=="-index" && i<argc-1) index=argv[++i];
     else if (opt=="-key" && i<argc-1) {
+      string key=argv[++i];
+      if (key=="-") {  // read the password from the first line of stdin
+        key="";
+        int c;
+        while ((c=getchar())!=EOF && c!='\n') key+=char(c);
+        if (key.size() && key[key.size()-1]=='\r') key.resize(key.size()-1);
+      }
       libzpaq::SHA256 sha256;
-      for (const char* p=argv[++i]; *p; ++p) sha256.put(*p);
+      for (const char* p=key.c_str(); *p; ++p) sha256.put(*p);
       memcpy(password_string, sha256.result(), 32);
       password=password_string;
     }
@@ -1657,6 +1686,7 @@ int Jidac::doCommand(int argc, const char** argv) {
   if (command=='a' && files.size()>0) return add();
   else if (command=='x') return extract();
   else if (command=='l') list();
+  else if (command=='S') return serve();
   else usage();
   return 0;
 }
@@ -1889,7 +1919,10 @@ int64_t Jidac::read_archive(const char* arc, int *errors) {
                     if (issel) dtr.ptr[i]=j;
                   }
                 }
-                if (issel) dt[fn]=dtr;
+                if (issel) {
+                  if (sv) serveAdd(sv, fn, int(ver.size())-1, dtr);
+                  else dt[fn]=dtr;
+                }
               }  // end while more files
             }  // end if 'i'
             else {
@@ -4085,6 +4118,7 @@ struct ExtractJob {         // list of jobs
   double maxMemory;         // largest memory used by any block (test mode)
   int64_t total_size;       // bytes to extract
   int64_t total_done;       // bytes extracted so far
+  int64_t inflight;         // bytes decompressed in blocks not yet written
 
   // Output files spanning several blocks stay open between blocks so
   // that each file is opened and closed once. A handle is removed from
@@ -4097,7 +4131,7 @@ struct ExtractJob {         // list of jobs
   unsigned clock;
 
   ExtractJob(Jidac& j): job(0), jd(j),
-      maxMemory(0), total_size(0), total_done(0), clock(0) {
+      maxMemory(0), total_size(0), total_done(0), inflight(0), clock(0) {
     init_mutex(mutex);
     for (int i=0; i<NFILEMUTEX; ++i) init_mutex(file_mutex[i]);
   }
@@ -4170,6 +4204,7 @@ ThreadReturn decompressThread(void* arg) {
   // Look for next READY job.
   int next=0;  // current job
   while (true) {
+    if (serveStopped(job.jd.sv)) return 0;
     lock(job.mutex);
     for (unsigned i=0; i<=job.jd.block.size(); ++i) {
       unsigned k=i+next;
@@ -4199,6 +4234,7 @@ ThreadReturn decompressThread(void* arg) {
 
     // Decompress
     double mem=0;  // how much memory used to decompress
+    int64_t counted=0;  // bytes of this block added to job.inflight
     try {
       assert(b.start>0);
       assert(b.start<job.jd.ht.size());
@@ -4216,9 +4252,21 @@ ThreadReturn decompressThread(void* arg) {
       if (mem>job.maxMemory) job.maxMemory=mem;
       while (d.findFilename()) {
         d.readComment();
-        while (out.size()<output_size && d.decompress(1<<14));
+        while (out.size()<output_size && !serveStopped(job.jd.sv)
+               && d.decompress(1<<14)) {
+          if (job.jd.sv) {  // progress within a large block
+            lock(job.mutex);
+            job.inflight+=int64_t(out.size())-counted;
+            counted=out.size();
+            serveProgress(job.jd.sv, job.total_done+job.inflight,
+                          job.total_size);
+            release(job.mutex);
+          }
+        }
+        if (serveStopped(job.jd.sv)) return 0;
         lock(job.mutex);
-        print_progress(job.total_size, job.total_done, job.jd.summary);
+        if (!job.jd.sv)
+          print_progress(job.total_size, job.total_done, job.jd.summary);
         if (job.jd.summary<=0)
           printf("[%d..%d] -> %1.0f\n", b.start, b.start+b.size-1,
               out.size()+0.0);
@@ -4264,6 +4312,7 @@ ThreadReturn decompressThread(void* arg) {
     // If out of memory, let another thread try
     catch (std::bad_alloc& e) {
       lock(job.mutex);
+      job.inflight-=counted;
       fflush(stdout);
       fprintf(stderr, "Job %d killed: %s\n", jobNumber, e.what());
       b.state=Block::READY;
@@ -4276,6 +4325,7 @@ ThreadReturn decompressThread(void* arg) {
     // Other errors: assume bad input
     catch (std::exception& e) {
       lock(job.mutex);
+      job.inflight-=counted;
       fflush(stdout);
       fprintf(stderr, "Job %d: skipping [%u..%u] at %1.0f: %s\n",
               jobNumber, b.start+b.extracted, b.start+b.size-1,
@@ -4389,6 +4439,7 @@ ThreadReturn decompressThread(void* arg) {
         offset+=usize;
         lock(job.mutex);
         job.total_done+=usize;
+        serveProgress(job.jd.sv, job.total_done, job.total_size);
         release(job.mutex);
       } // end for j
 
@@ -4406,6 +4457,11 @@ ThreadReturn decompressThread(void* arg) {
       }
       release(fmutex);
     } // end for ip
+    if (counted) {
+      lock(job.mutex);
+      job.inflight-=counted;
+      release(job.mutex);
+    }
   } // end while true
 
   // Last block
@@ -4537,6 +4593,13 @@ int Jidac::extract() {
     out.close();
     return 0;
   }
+  return extractFiles(sz);
+}
+
+// Extract (or test with -test, or repack with -repack) the files of dt,
+// selected by read_archive() or by serve(), to their renamed paths. sz is
+// the archive size, shown by -repack. Return 1 if error else 0.
+int Jidac::extractFiles(int64_t sz) {
 
   // Label files to extract with data=0.
   // Skip existing output files. If force then skip only if equal
@@ -4731,7 +4794,7 @@ int Jidac::extract() {
   if (in.isopen()) {
     FP outf=FPNULL;
     DTMap::iterator dtptr=dt.end();
-    for (unsigned i=0; i<block.size(); ++i) {
+    for (unsigned i=0; i<block.size() && !serveStopped(sv); ++i) {
       if (block[i].usize<0 && block[i].size>0) {
         Block& b=block[i];
         try {
@@ -4856,6 +4919,11 @@ int Jidac::extract() {
         extracted-errors, extracted, errors, job.maxMemory/1000000,
         int(tid.size()));
   }
+  xfiles=extracted;
+  xskipped=skipped;
+  xerrors=errors;
+  xrefused=refused;
+  xbytes=job.total_done;
   return errors>0 || refused>0;
 }
 
@@ -5049,6 +5117,526 @@ int Jidac::list() {
   if (dhsize!=dcsize)  // index?
     printf("Note: %1.0f of %1.0f compressed bytes are in archive\n",
         dcsize+0.0, dhsize+0.0);
+  return 0;
+}
+
+/////////////////////////////// serve //////////////////////////////////
+
+// zpaq serve reads the index of every version once and answers the
+// requests of a graphical interface on stdin/stdout. The protocol is
+// described with the serve command in zpaq.pod.
+
+// One update of a path
+struct SEnt {
+  int ver;          // version number, 1...
+  unsigned nptr;    // number of fragment IDs
+  size_t ptr;       // index of the first one in ServeState::pool
+  int64_t date;     // decimal YYYYMMDDHHMMSS (UT), 0 if deleted
+  int64_t size;     // -1 if unknown
+  int64_t attr;
+};
+typedef map<string, vector<SEnt> > SMap;
+
+struct ServeState {
+  SMap h;                  // history of each path, in version order
+  vector<unsigned> pool;   // fragment IDs of all the updates
+  FILE* out;               // protocol output
+  Mutex mutex;             // protects out
+  std::atomic<bool> stop;  // cancel the running job
+  std::atomic<bool> busy;  // a job is running
+  bool joined;             // the thread of the last job was joined
+  ThreadID tid;            // thread of the last job
+  int64_t last;            // time of the last progress event (ms)
+  ServeState(): out(0), stop(false), busy(false), joined(true), last(0) {
+    init_mutex(mutex);
+  }
+  ~ServeState() {destroy_mutex(mutex);}
+};
+
+// Called by read_archive() for each update of a file
+void serveAdd(ServeState* s, const string& fn, int v, const DT& d) {
+  SEnt e;
+  e.ver=v;
+  e.nptr=d.ptr.size();
+  e.ptr=s->pool.size();
+  e.date=d.date;
+  e.size=0;
+  e.attr=d.attr;
+  s->pool.insert(s->pool.end(), d.ptr.begin(), d.ptr.end());
+  s->h[fn].push_back(e);
+}
+
+bool serveStopped(ServeState* s) {
+  return s && s->stop;
+}
+
+// Send a progress event at most every 250 ms. Callers hold the job lock.
+void serveProgress(ServeState* s, int64_t done, int64_t total) {
+  if (!s) return;
+  const int64_t now=mtime();
+  if (now-s->last<250) return;
+  s->last=now;
+  if (done>total) done=total;
+  lock(s->mutex);
+  fprintf(s->out, "E\tprogress\t%1.0f\t%1.0f\n", done+0.0, total+0.0);
+  fflush(s->out);
+  release(s->mutex);
+}
+
+namespace {
+
+// State of a path at version v, or 0 if absent or deleted
+const SEnt* sentAt(const vector<SEnt>& h, int v) {
+  const SEnt* r=0;
+  for (size_t i=0; i<h.size() && h[i].ver<=v; ++i) r=&h[i];
+  return r && r->date ? r : 0;
+}
+
+void addNum(string& r, int64_t x) {
+  char b[24];
+  int n=0;
+  uint64_t u=x<0 ? 0-uint64_t(x) : uint64_t(x);
+  do b[n++]=char('0'+u%10); while (u/=10);
+  if (x<0) r+='-';
+  while (n) r+=b[--n];
+}
+
+// Paths are written with \ tab newline and CR escaped as \\ \t \n \r
+void addEsc(string& r, const char* p, size_t n) {
+  for (size_t i=0; i<n; ++i) {
+    const char c=p[i];
+    if (c=='\\') r+="\\\\";
+    else if (c=='\t') r+="\\t";
+    else if (c=='\n') r+="\\n";
+    else if (c=='\r') r+="\\r";
+    else r+=c;
+  }
+}
+
+string unEsc(const string& s) {
+  string r;
+  for (size_t i=0; i<s.size(); ++i) {
+    if (s[i]=='\\' && i+1<s.size()) {
+      const char c=s[++i];
+      r+=c=='t' ? '\t' : c=='n' ? '\n' : c=='r' ? '\r' : c;
+    }
+    else r+=s[i];
+  }
+  return r;
+}
+
+// type name date size attr updates
+void addEnt(string& r, char type, const char* name, size_t n,
+            const SEnt* e, size_t updates) {
+  r+=type;
+  r+='\t';
+  addEsc(r, name, n);
+  r+='\t';
+  addNum(r, e ? e->date : 0);
+  r+='\t';
+  addNum(r, e ? e->size : 0);
+  r+='\t';
+  addNum(r, e ? e->attr : 0);
+  r+='\t';
+  addNum(r, updates);
+  r+='\n';
+}
+
+int lowerA(int c) {
+  return c>='A' && c<='Z' ? c+32 : c;
+}
+
+// Does s contain the lower case string t, ignoring ASCII case?
+bool icontains(const string& s, const string& t) {
+  const size_t n=t.size();
+  if (n==0) return true;
+  if (s.size()<n) return false;
+  const int c0=(unsigned char)t[0];
+  const int c1=c0>='a' && c0<='z' ? c0-32 : c0;  // upper case of c0
+  const char* const end=s.data()+s.size()-n+1;
+  for (int pass=0; pass<(c1!=c0 ? 2 : 1); ++pass) {  // find t[0] by memchr
+    const char* q=s.data();
+    while (q<end && (q=(const char*)memchr(q, pass ? c1 : c0, end-q))) {
+      size_t j=1;
+      while (j<n && lowerA((unsigned char)q[j])==(unsigned char)t[j]) ++j;
+      if (j==n) return true;
+      ++q;
+    }
+  }
+  return false;
+}
+
+bool startsWith(const string& s, const string& p) {
+  return s.compare(0, p.size(), p)==0;
+}
+
+int64_t usSince(const std::chrono::steady_clock::time_point& t) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now()-t).count();
+}
+
+}  // namespace
+
+// Run the extraction or test prepared by serve()
+ThreadReturn serveJobThread(void* arg) {
+  Jidac& jd=*(Jidac*)arg;
+  ServeState& s=*jd.sv;
+  string status="ok";
+  try {
+    jd.extractFiles();
+  }
+  catch (std::exception& e) {
+    status=string("error ")+e.what();
+  }
+  if (s.stop) status="cancelled";
+  string r="E\tend\t";
+  addEsc(r, status.c_str(), status.size());
+  r+='\t';
+  addNum(r, jd.xfiles);
+  r+='\t';
+  addNum(r, jd.xskipped);
+  r+='\t';
+  addNum(r, jd.xerrors+jd.xrefused);
+  r+='\t';
+  addNum(r, jd.xbytes);
+  r+='\n';
+  s.busy=false;  // a new job first joins this thread
+  lock(s.mutex);
+  fputs(r.c_str(), s.out);
+  fflush(s.out);
+  release(s.mutex);
+  return 0;
+}
+
+int Jidac::serve() {
+  ServeState s;
+
+  // The protocol owns the original stdout. What the rest of zpaq prints
+  // goes to stderr, including the banner still in the buffer of stdout.
+#ifdef unix
+  const int fd=dup(1);
+  dup2(2, 1);
+  s.out=fdopen(fd, "wb");
+#else
+  const int fd=_dup(1);
+  _dup2(2, 1);
+  _setmode(fd, _O_BINARY);
+  _setmode(_fileno(stdin), _O_BINARY);
+  s.out=_fdopen(fd, "wb");
+#endif
+  if (!s.out) error("serve: cannot open the output");
+  setvbuf(s.out, 0, _IOFBF, 1<<16);
+
+  // Read the index of every version into s.h
+  const std::chrono::steady_clock::time_point t0=
+      std::chrono::steady_clock::now();
+  sv=&s;
+  all=0;
+  version=DEFAULT_VERSION;
+  int errors=0;
+  try {
+    if (read_archive(archive.c_str(), &errors)<1)
+      error("archive not found or empty");
+  }
+  catch (std::exception& e) {
+    fprintf(s.out, "ERR\tcannot read %s: %s\n", archive.c_str(), e.what());
+    fclose(s.out);
+    sv=0;
+    return 2;
+  }
+  const int nver=int(ver.size())-1;
+  for (SMap::iterator p=s.h.begin(); p!=s.h.end(); ++p) {
+    for (size_t i=0; i<p->second.size(); ++i) {
+      SEnt& e=p->second[i];
+      for (unsigned k=0; k<e.nptr && e.size>=0; ++k) {
+        const unsigned j=s.pool[e.ptr+k];
+        if (j>0 && j<ht.size()) {
+          if (ht[j].usize>=0) e.size+=ht[j].usize;
+          else e.size=-1;
+        }
+      }
+    }
+  }
+  const vector<Block> block0=block;  // blocks before any extraction
+  fprintf(s.out, "READY\t1\t%d\t%u\t%1.0f\t%d\n", nver, unsigned(s.h.size()),
+          usSince(t0)/1000.0, errors);
+  fflush(s.out);
+
+  // Answer requests
+  string line;
+  int c=0;
+  while (c!=EOF) {
+    line="";
+    while ((c=getchar())!=EOF && c!='\n') line+=char(c);
+    if (line.size() && line[line.size()-1]=='\r') line.resize(line.size()-1);
+    if (line=="" && c==EOF) break;
+    const std::chrono::steady_clock::time_point q0=
+        std::chrono::steady_clock::now();
+    vector<string> f(1);
+    for (size_t i=0; i<line.size(); ++i) {
+      if (line[i]=='\t') f.push_back("");
+      else f.back()+=line[i];
+    }
+    for (size_t i=1; i<f.size(); ++i) f[i]=unEsc(f[i]);
+    const string& cmd=f[0];
+    string r;   // answer lines
+    unsigned lines=0, matches=0;
+    string err;
+    try {
+      if (cmd=="quit") break;
+
+      // versions -> V ver date updates deletes csize
+      else if (cmd=="versions") {
+        for (int i=1; i<=nver; ++i, ++lines) {
+          r+="V\t";
+          addNum(r, i);
+          r+='\t';
+          addNum(r, ver[i].date);
+          r+='\t';
+          addNum(r, ver[i].updates);
+          r+='\t';
+          addNum(r, ver[i].deletes);
+          r+='\t';
+          addNum(r, ver[i].csize);
+          r+='\n';
+        }
+        matches=lines;
+      }
+
+      // ls dir ver -> D|F name date size attr updates
+      else if (cmd=="ls" && f.size()==3) {
+        string d=f[1];
+        if (d!="" && d[d.size()-1]!='/') d+='/';
+        int v=atoi(f[2].c_str());
+        if (v<=0 || v>nver) v=nver;
+        SMap::iterator it=s.h.lower_bound(d);
+        while (it!=s.h.end() && startsWith(it->first, d)) {
+          const string& k=it->first;
+          if (k.size()==d.size()) {  // entry of d itself
+            ++it;
+            continue;
+          }
+          const size_t slash=k.find('/', d.size());
+          if (slash==string::npos) {  // file in d
+            const SEnt* e=sentAt(it->second, v);
+            if (e) {
+              addEnt(r, 'F', k.c_str()+d.size(), k.size()-d.size(), e,
+                     it->second.size());
+              ++lines;
+            }
+            ++it;
+          }
+          else {  // subdirectory: skip its subtree, '0' follows '/'
+            const SMap::iterator end=s.h.lower_bound(k.substr(0, slash)+'0');
+            const SEnt* e=0;
+            size_t updates=0;
+            bool alive=false;
+            if (k.size()==slash+1) {  // the directory has its own entry
+              e=sentAt(it->second, v);
+              updates=it->second.size();
+              alive=e!=0;
+            }
+            else
+              for (SMap::iterator q=it; q!=end && !alive; ++q)
+                alive=sentAt(q->second, v)!=0;
+            if (alive) {
+              addEnt(r, 'D', k.c_str()+d.size(), slash+1-d.size(), e,
+                     updates);
+              ++lines;
+            }
+            it=end;
+          }
+        }
+        matches=lines;
+      }
+
+      // stat path ver -> S path date size attr updates files dirs bytes
+      else if (cmd=="stat" && f.size()==3) {
+        const string& p=f[1];
+        int v=atoi(f[2].c_str());
+        if (v<=0 || v>nver) v=nver;
+        const bool isdir=p=="" || p[p.size()-1]=='/';
+        const SEnt* e=0;
+        size_t updates=0;
+        int64_t files=0, dirs=0, bytes=0;
+        SMap::iterator it=s.h.lower_bound(p);
+        if (it!=s.h.end() && it->first==p) {
+          e=sentAt(it->second, v);
+          updates=it->second.size();
+        }
+        if (isdir) {
+          for (; it!=s.h.end() && startsWith(it->first, p); ++it) {
+            const SEnt* q=sentAt(it->second, v);
+            if (!q || it->first==p) continue;
+            if (it->first[it->first.size()-1]=='/') ++dirs;
+            else {
+              ++files;
+              if (q->size>0) bytes+=q->size;
+            }
+          }
+        }
+        if (!e && files+dirs==0) error("not found");
+        r+="S\t";
+        addEsc(r, p.c_str(), p.size());
+        string ent;
+        addEnt(ent, 'S', "", 0, e, updates);
+        r+=ent.substr(2, ent.size()-3);  // date size attr updates
+        r+='\t';
+        addNum(r, files);
+        r+='\t';
+        addNum(r, dirs);
+        r+='\t';
+        addNum(r, bytes);
+        r+='\n';
+        lines=matches=1;
+      }
+
+      // hist path -> H ver date size attr (date 0 = deleted)
+      else if (cmd=="hist" && f.size()==2) {
+        SMap::iterator it=s.h.find(f[1]);
+        if (it==s.h.end()) error("not found");
+        for (size_t i=0; i<it->second.size(); ++i, ++lines) {
+          const SEnt& e=it->second[i];
+          r+="H\t";
+          addNum(r, e.ver);
+          r+='\t';
+          addNum(r, e.date);
+          r+='\t';
+          addNum(r, e.size);
+          r+='\t';
+          addNum(r, e.attr);
+          r+='\n';
+        }
+        matches=lines;
+      }
+
+      // find text ver [max [dir]] -> D|F path date size attr updates
+      else if (cmd=="find" && f.size()>=3 && f.size()<=5) {
+        string t=f[1];
+        for (size_t i=0; i<t.size(); ++i) t[i]=char(lowerA((unsigned char)t[i]));
+        int v=atoi(f[2].c_str());
+        if (v<=0 || v>nver) v=nver;
+        const unsigned max=f.size()>3 ? atoi(f[3].c_str()) : 1000;
+        const string d=f.size()>4 ? f[4] : string();
+        for (SMap::iterator it=s.h.lower_bound(d);
+             it!=s.h.end() && startsWith(it->first, d); ++it) {
+          const string& k=it->first;
+          if (!icontains(k, t)) continue;
+          const SEnt* e=sentAt(it->second, v);
+          if (!e) continue;
+          ++matches;
+          if (lines<max) {
+            addEnt(r, k[k.size()-1]=='/' ? 'D' : 'F', k.c_str(), k.size(), e,
+                   it->second.size());
+            ++lines;
+          }
+        }
+      }
+
+      // extract ver dest overwrite path... / test ver path...
+      // Start a job and answer at once. The job sends events
+      // E progress done total, then E end status files skipped errors bytes
+      else if ((cmd=="extract" && f.size()>=5) || (cmd=="test" && f.size()>=3)) {
+        if (s.busy) error("a job is running");
+        if (!s.joined) {
+          join(s.tid);
+          s.joined=true;
+        }
+        int v=atoi(f[1].c_str());
+        if (v<=0 || v>nver) v=nver;
+        dotest=cmd=="test";
+        string dest;
+        size_t first=2;
+        if (!dotest) {
+          dest=f[2];
+          for (size_t i=0; i<dest.size(); ++i) if (dest[i]=='\\') dest[i]='/';
+          while (dest.size()>1 && dest[dest.size()-1]=='/')
+            dest.resize(dest.size()-1);
+          if (dest=="") error("no destination");
+          force=f[3]=="1";
+          first=4;
+        }
+        dt.clear();
+        files.clear();
+        tofiles.clear();
+        block=block0;
+        summary=1;
+        repack=0;
+        xfiles=xskipped=xerrors=xrefused=0;
+        xbytes=0;
+        for (size_t i=first; i<f.size(); ++i) {
+          const string& p=f[i];
+          const bool isdir=p=="" || p[p.size()-1]=='/';
+          if (!dotest) {  // p -> dest/basename(p), all of it with -to dest
+            if (p=="") {
+              if (f.size()!=first+1) error("the root must be alone");
+              tofiles.push_back(dest);
+            }
+            else {
+              const string q=isdir ? p.substr(0, p.size()-1) : p;
+              string name=q.substr(q.rfind('/')+1);
+              string clean;
+              for (size_t j=0; j<name.size(); ++j)
+                if (name[j]!=':') clean+=name[j];  // drive letter
+              if (clean=="") error("bad path");
+              files.push_back(p);
+              tofiles.push_back(dest+"/"+clean+(isdir ? "/" : ""));
+            }
+          }
+          SMap::iterator it=s.h.lower_bound(p);
+          for (; it!=s.h.end() && (isdir ? startsWith(it->first, p)
+                                         : it->first==p); ++it) {
+            const SEnt* e=sentAt(it->second, v);
+            if (!e) continue;
+            DT& d=dt[it->first];
+            d.date=e->date;
+            d.size=e->size;
+            d.attr=noattributes ? 0 : e->attr;
+            d.ptr.assign(s.pool.begin()+e->ptr, s.pool.begin()+e->ptr+e->nptr);
+          }
+        }
+        if (dt.empty()) error("nothing to extract");
+        matches=dt.size();
+        s.stop=false;
+        s.busy=true;
+        s.joined=false;
+        s.last=0;
+        run(s.tid, serveJobThread, this);
+      }
+
+      else if (cmd=="cancel") {
+        if (s.busy) s.stop=true;
+      }
+      else error("unknown request");
+    }
+    catch (std::exception& e) {
+      err=e.what();
+    }
+    if (err!="") {
+      r="ERR\t";
+      addEsc(r, err.c_str(), err.size());
+      r+='\n';
+    }
+    else {
+      r+="OK\t";
+      addNum(r, lines);
+      r+='\t';
+      addNum(r, usSince(q0));
+      r+='\t';
+      addNum(r, matches);
+      r+='\n';
+    }
+    lock(s.mutex);
+    fwrite(r.data(), 1, r.size(), s.out);
+    fflush(s.out);
+    release(s.mutex);
+  }
+
+  // quit or end of input: stop the job
+  if (s.busy) s.stop=true;
+  if (!s.joined) join(s.tid);
+  fclose(s.out);
+  sv=0;
   return 0;
 }
 

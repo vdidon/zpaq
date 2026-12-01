@@ -46,8 +46,8 @@ and Unix/Linux/OS X.
 
 =head1 COMMANDS
 
-I<command> is one of C<add>, C<extract>, or C<list>
-Commands may be abbreviated to C<a>, C<x>, or C<l> respectively.
+I<command> is one of C<add>, C<extract>, C<list> or C<serve>.
+The first three may be abbreviated to C<a>, C<x>, or C<l> respectively.
 I<archive> is assumed to have a C<.zpaq> extension if no extension is
 specified.
 
@@ -206,6 +206,95 @@ C<i>ntegrity stream, C<v>irtual, no C<s>crub data.
 I<archive> may be "", which is equivalent to comparing with an empty
 archive.
 
+=item serve
+
+Read the index of every version of I<archive> once and keep it in
+memory, then answer requests read from standard input, one per line,
+on standard output. This is meant for a graphical interface, which can
+browse any version of a large archive without reading the index again.
+C<-key>, C<-noattributes> and C<-threads> apply. Messages that zpaq
+prints otherwise go to standard error. The archive is not read again:
+after an C<add>, start a new C<serve>.
+
+Fields are separated by tabs and lines end with a line feed. Paths are
+UTF-8, with C</> separators, as saved in the archive. A directory ends
+with C</> and the root is the empty string. In paths, in requests and
+answers, a backslash, a tab, a line feed and a carriage return are
+written C<\\>, C<\t>, C<\n> and C<\r>. Versions are numbered from 1;
+0 or a number out of range means the last one. Dates are
+I<YYYYMMDDHHMMSS> (UT), 0 for a deleted file. Attributes are as saved:
+C<w> plus the Windows attributes shifted left by 8 bits, or C<u> plus
+the Unix permissions shifted left by 8 bits, as a number. A size of -1
+is unknown.
+
+When the index is read, zpaq writes C<READY 1> I<versions paths
+milliseconds errors>, where 1 is the protocol version, or C<ERR>
+I<message> and exits. Then each request gets zero or more lines, then
+C<OK> I<lines microseconds matches> or C<ERR> I<message>. The requests
+are:
+
+=over
+
+=item C<versions>
+
+One line C<V> I<version date updates deletes compressed_size> per version.
+
+=item C<ls> I<directory version>
+
+The files and directories directly in I<directory> at I<version>, one
+line C<D> or C<F> I<name date size attributes updates> each, where
+I<updates> is the number of updates of the path in all versions. A
+directory without an entry of its own in the archive has a date, a size
+and attributes of 0.
+
+=item C<stat> I<path version>
+
+One line C<S> I<path date size attributes updates files directories
+bytes>, where the last three count the contents of a directory at any
+depth (0 for a file).
+
+=item C<hist> I<path>
+
+One line C<H> I<version date size attributes> per update of I<path>.
+
+=item C<find> I<text version> [I<max> [I<directory>]]
+
+The paths that contain I<text>, ignoring the case of ASCII letters,
+within I<directory> (default: the whole archive) at I<version>, as
+C<D> or C<F> I<path date size attributes updates>, at most I<max>
+(default 1000) of them. I<matches> gives how many were found.
+
+=item C<extract> I<version destination overwrite path>...
+
+Start extracting the I<path>s at I<version> and answer at once, with
+I<matches> the number of files and directories selected. Each I<path>,
+a file or a directory, is extracted to I<destination>/I<name>, where
+I<name> is its last component without C<:>. The root C<""> alone
+extracts the whole archive into I<destination> as C<-to> would. With
+I<overwrite> 1, existing files are overwritten, else they are skipped.
+
+=item C<test> I<version path>...
+
+Like C<extract>, but only verify the checksums of the I<path>s.
+
+=item C<cancel>
+
+Stop the running C<extract> or C<test>. Files being written are left
+incomplete and counted as errors.
+
+=item C<quit>
+
+Stop the running job and exit, as at the end of the input.
+
+=back
+
+Only one C<extract> or C<test> runs at a time, and the other requests
+are answered while it runs. It sends event lines between answers:
+C<E progress> I<done total> (bytes, at most 4 times per second, an
+estimate while a block is decompressed) and, at the end, C<E end>
+I<status files skipped errors bytes>, where I<status> is C<ok>,
+C<cancelled> or C<error> followed by a message.
+
 =back
 
 =head1 OPTIONS
@@ -334,6 +423,8 @@ is not used to overwrite.
 =item -key I<password>
 
 This option is required for all commands operating on an encrypted archive.
+If I<password> is C<->, it is read from the first line of standard input,
+so that it does not appear in the list of processes.
 When creating a new archive with C<add>, the new archive will be encrypted
 with I<password> and all subsequent operations will require the same
 password.
