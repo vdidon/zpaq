@@ -216,8 +216,12 @@ OK	2	391000	2
 ```
 
 The answer lists the paths that exist at *version* and contain *text*
-anywhere, not only in the last component. The search ignores the case of
-the ASCII letters only, so `é` does not match `É`.
+anywhere, not only in the last component. The search ignores case, by
+simple case folding, for the Latin letters (with those of Latin-1 and Latin
+Extended-A), Greek, Cyrillic, Armenian and the full width Latin letters:
+`ÉTÉ` finds `été`. It does not ignore accents (`ete` does not find
+`été`) and does not normalize Unicode: an `é` saved as `e` followed by a
+combining accent, as macOS writes names, matches only the same sequence.
 
 - *max* limits the number of lines sent (default 1000). *matches*, in the
   `OK` line, counts every path found.
@@ -226,7 +230,8 @@ the ASCII letters only, so `é` does not match `É`.
 Each line has the same fields as in `ls`, but with the full path. The
 search visits every path below *directory*, which takes about 0.12 µs per
 path: 0.25 s in the server on 2 million paths, and 0.4 s with a client in
-Python that reads 1000 results. An interface should therefore wait for the
+Python that reads 1000 results. A *text* with characters outside ASCII
+costs more, since every path is turned to lower case first. An interface should therefore wait for the
 user to pause typing before it sends the request.
 
 ### extract, test, cancel, quit
@@ -447,8 +452,9 @@ of two between runs.
   see later changes to it (see
   [Lifetime of the server](#lifetime-of-the-server)).
 - **Jobs.** Only one `extract` or `test` runs at a time.
-- **Search.** `find` ignores the case of ASCII letters only, and it
-  visits every path (about 0.12 µs each).
+- **Search.** `find` folds the case of the scripts listed in
+  [find](#find-text-version-max-directory) only, ignores neither accents
+  nor Unicode normalization, and visits every path (about 0.12 µs each).
 - **Directory sizes.** `ls` gives no size for directories: use `stat`.
 - **Cancel at the end of a job.** A `cancel` that arrives just as a job
   ends can turn its status into `cancelled` even though everything was

@@ -259,7 +259,8 @@ One line C<H> I<version date size attributes> per update of I<path>.
 
 =item C<find> I<text version> [I<max> [I<directory>]]
 
-The paths that contain I<text>, ignoring the case of ASCII letters,
+The paths that contain I<text>, ignoring case (simple case folding of
+Latin, Greek, Cyrillic, Armenian and full width Latin letters, not accents),
 within I<directory> (default: the whole archive) at I<version>, as
 C<D> or C<F> I<path date size attributes updates>, at most I<max>
 (default 1000) of them. I<matches> gives how many were found.

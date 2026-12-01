@@ -5266,6 +5266,89 @@ bool icontains(const string& s, const string& t) {
   return false;
 }
 
+// Lower case of a code point, by simple case folding, for the scripts
+// of most file names: Latin (Latin-1 and Latin Extended-A), Greek,
+// Cyrillic, Armenian and the full width Latin letters. Others are kept.
+unsigned lowerU(unsigned c) {
+  if (c<0x80) return c>='A' && c<='Z' ? c+32 : c;
+  if (c>=0xC0 && c<=0xDE && c!=0xD7) return c+32;      // U+00C0..U+00DE
+  if (c>=0x100 && c<=0x17F) {                          // Latin Extended-A
+    if (c==0x130) return 'i';                          // U+0130 dotted I
+    if (c==0x178) return 0xFF;                         // U+0178
+    if (c==0x17F) return 's';                          // U+017F long s
+    if (c==0x131 || c==0x138 || c==0x149) return c;    // already lower case
+    if ((c>=0x139 && c<=0x148) || c>=0x179) return c&1 ? c+1 : c;
+    return c&1 ? c : c+1;
+  }
+  if (c>=0x391 && c<=0x3AB && c!=0x3A2) return c+32;   // Greek capitals
+  if (c==0x386) return 0x3AC;                          // Greek with tonos
+  if (c>=0x388 && c<=0x38A) return c+37;               // Greek with tonos
+  if (c==0x38C) return 0x3CC;                          // Greek with tonos
+  if (c==0x38E || c==0x38F) return c+63;               // Greek with tonos
+  if (c==0x3C2) return 0x3C3;                          // final sigma
+  if (c>=0x400 && c<=0x40F) return c+80;               // Cyrillic U+0400..U+040F
+  if (c>=0x410 && c<=0x42F) return c+32;               // Cyrillic capitals
+  if ((c>=0x460 && c<=0x481) || (c>=0x48A && c<=0x4BF)
+      || (c>=0x4D0 && c<=0x52F)) return c&1 ? c : c+1;
+  if (c==0x4C0) return 0x4CF;                          // Cyrillic palochka
+  if (c>=0x4C1 && c<=0x4CE) return c&1 ? c+1 : c;
+  if (c>=0x531 && c<=0x556) return c+48;               // Armenian
+  if (c>=0xFF21 && c<=0xFF3A) return c+32;             // full width A..Z
+  return c;
+}
+
+// Append code point u to r in UTF-8
+void putUTF8(string& r, unsigned u) {
+  if (u<0x80) r+=char(u);
+  else if (u<0x800) {
+    r+=char(0xC0|u>>6);
+    r+=char(0x80|(u&0x3F));
+  }
+  else if (u<0x10000) {
+    r+=char(0xE0|u>>12);
+    r+=char(0x80|(u>>6&0x3F));
+    r+=char(0x80|(u&0x3F));
+  }
+  else {
+    r+=char(0xF0|u>>18);
+    r+=char(0x80|(u>>12&0x3F));
+    r+=char(0x80|(u>>6&0x3F));
+    r+=char(0x80|(u&0x3F));
+  }
+}
+
+// r = the UTF-8 string s in lower case (lowerU). Bytes that are not
+// valid UTF-8 are copied unchanged.
+void lowerUTF8(const string& s, string& r) {
+  r.clear();
+  const size_t n=s.size();
+  for (size_t i=0; i<n;) {
+    const unsigned c=(unsigned char)s[i];
+    if (c<0x80) {
+      r+=char(c>='A' && c<='Z' ? c+32 : c);
+      ++i;
+      continue;
+    }
+    unsigned u=0, len=0;
+    if (c>=0xC2 && c<0xE0) u=c&0x1F, len=2;
+    else if (c>=0xE0 && c<0xF0) u=c&0x0F, len=3;
+    else if (c>=0xF0 && c<0xF5) u=c&0x07, len=4;
+    bool ok=len>0 && i+len<=n;
+    for (unsigned k=1; ok && k<len; ++k) {
+      const unsigned d=(unsigned char)s[i+k];
+      ok=(d&0xC0)==0x80;
+      u=u<<6|(d&0x3F);
+    }
+    if (!ok) {
+      r+=char(c);
+      ++i;
+      continue;
+    }
+    putUTF8(r, lowerU(u));
+    i+=len;
+  }
+}
+
 bool startsWith(const string& s, const string& p) {
   return s.compare(0, p.size(), p)==0;
 }
@@ -5518,9 +5601,13 @@ int Jidac::serve() {
       }
 
       // find text ver [max [dir]] -> D|F path date size attr updates
+      // ignoring case (lowerU). An ASCII text is searched with icontains()
+      // on the raw paths, others in the paths turned to lower case.
       else if (cmd=="find" && f.size()>=3 && f.size()<=5) {
-        string t=f[1];
-        for (size_t i=0; i<t.size(); ++i) t[i]=char(lowerA((unsigned char)t[i]));
+        bool ascii=true;
+        for (size_t i=0; i<f[1].size(); ++i) if (f[1][i]&0x80) ascii=false;
+        string t, low;
+        lowerUTF8(f[1], t);
         int v=atoi(f[2].c_str());
         if (v<=0 || v>nver) v=nver;
         const unsigned max=f.size()>3 ? atoi(f[3].c_str()) : 1000;
@@ -5528,7 +5615,13 @@ int Jidac::serve() {
         for (SMap::iterator it=s.h.lower_bound(d);
              it!=s.h.end() && startsWith(it->first, d); ++it) {
           const string& k=it->first;
-          if (!icontains(k, t)) continue;
+          if (ascii) {
+            if (!icontains(k, t)) continue;
+          }
+          else {
+            lowerUTF8(k, low);
+            if (low.find(t)==string::npos) continue;
+          }
           const SEnt* e=sentAt(it->second, v);
           if (!e) continue;
           ++matches;
