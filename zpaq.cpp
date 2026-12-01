@@ -5372,7 +5372,24 @@ ThreadReturn serveJobThread(void* arg) {
     status=string("error ")+e.what();
   }
   if (s.stop) status="cancelled";
-  string r="E\tend\t";
+
+  // Files started but not finished, so that an interface can delete them.
+  // Files with no fragment written were not created (or not truncated).
+  string r;
+  if (!jd.dotest) {
+    for (DTMap::iterator p=jd.dt.begin(); p!=jd.dt.end(); ++p) {
+      const string& k=p->first;
+      const int64_t n=p->second.data;
+      if (p->second.date && n>0 && n<int64_t(p->second.ptr.size())
+          && k!="" && k[k.size()-1]!='/') {
+        const string fn=jd.rename(k);
+        r+="E\tincomplete\t";
+        addEsc(r, fn.c_str(), fn.size());
+        r+='\n';
+      }
+    }
+  }
+  r+="E\tend\t";
   addEsc(r, status.c_str(), status.size());
   r+='\t';
   addNum(r, jd.xfiles);

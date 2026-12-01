@@ -282,12 +282,19 @@ every line that starts with `E` is an event.
   so far, out of the total. It is sent at most 4 times per second. Inside a
   large block, *done* is an estimate based on the decompressed data. In the
   streaming format, no progress is reported.
+- **`E incomplete` *path*.** A file that was started but not finished,
+  because the job was cancelled or failed: it exists at *path*, the
+  destination path as written, with part of its contents. One line per
+  such file comes just before `E end`. Files with nothing written are not
+  listed: they were not created, or, with *overwrite* 1, not truncated, so
+  an existing file there is intact. An interface can offer to delete the
+  listed files.
 - **`E end` *status files skipped errors bytes*.** It is the last event of
   a job. *status* is `ok`, `cancelled`, or `error` followed by a
   message. *files* is the number of files written or tested. *skipped*
   counts the existing files left alone (with *overwrite* 0) and the
   identical ones (with *overwrite* 1). *errors* counts the files that are
-  incomplete or could not be written. *bytes* is the number of bytes
+  incomplete (listed by `E incomplete`) or that were not written at all. *bytes* is the number of bytes
   written or tested (0 in the streaming format).
 
 Only one job runs at a time: an `extract` or a `test` sent while
@@ -299,9 +306,10 @@ extraction.
 
 `cancel` stops the running job. The blocks being decompressed are
 abandoned within a few milliseconds (10 to 30 ms in the tests), then
-`E end cancelled` follows. Files already started are left incomplete and
-counted in *errors*, so an interface may offer to delete them. With no
-running job, `cancel` does nothing and answers `OK`.
+`E end cancelled` follows. Files already started are left incomplete,
+listed by `E incomplete` and counted in *errors*, so an interface may
+offer to delete them. With no running job, `cancel` does nothing and
+answers `OK`.
 
 ## Lifetime of the server
 

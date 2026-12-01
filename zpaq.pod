@@ -281,7 +281,7 @@ Like C<extract>, but only verify the checksums of the I<path>s.
 =item C<cancel>
 
 Stop the running C<extract> or C<test>. Files being written are left
-incomplete and counted as errors.
+incomplete, listed by C<E incomplete> and counted as errors.
 
 =item C<quit>
 
@@ -292,9 +292,10 @@ Stop the running job and exit, as at the end of the input.
 Only one C<extract> or C<test> runs at a time, and the other requests
 are answered while it runs. It sends event lines between answers:
 C<E progress> I<done total> (bytes, at most 4 times per second, an
-estimate while a block is decompressed) and, at the end, C<E end>
-I<status files skipped errors bytes>, where I<status> is C<ok>,
-C<cancelled> or C<error> followed by a message.
+estimate while a block is decompressed), C<E incomplete> I<path> for each
+file started but not finished (after a cancel or an error), and, at the
+end, C<E end> I<status files skipped errors bytes>, where I<status> is
+C<ok>, C<cancelled> or C<error> followed by a message.
 
 F<doc/serve.md> in the source distribution has examples and a client in
 Python.
