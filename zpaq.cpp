@@ -1313,6 +1313,10 @@ struct ServeState;
 void serveAdd(ServeState* s, const string& fn, int v, const DT& d);
 bool serveStopped(ServeState* s);
 void serveProgress(ServeState* s, int64_t done, int64_t total);
+struct CachedBlock;
+CachedBlock* serveCacheTake(ServeState* s, int64_t offset, bool add);
+void serveCachePut(ServeState* s, CachedBlock* c, bool keep);
+int64_t serveCacheHas(ServeState* s, int64_t offset, int64_t need);
 
 // Do everything
 class Jidac {
@@ -1347,6 +1351,7 @@ private:
   int summary;              // summary option if > 0, detailed if -1
   bool dotest;              // -test option
   int threads;              // default is number of cores
+  double cachemb;           // serve: -cache, MB of decoded blocks to keep
   vector<string> tofiles;   // -to option
   int64_t date;             // now as decimal YYYYMMDDHHMMSS (UT)
   int64_t version;          // version number or 14 digit date
@@ -1406,6 +1411,7 @@ void Jidac::usage() {
 "      serve       Answer requests of a graphical interface (see zpaq.pod).\n"
 "Options:\n"
 "  -all [N]        Extract/list versions in N [4] digit directories.\n"
+"  -cache N        Serve: keep up to N MB of decoded blocks (default 512).\n"
 "  --exclude=P|P   Exclude names matching any P at any depth, e.g. .venv|venv\n"
 "  -f -force       Add: append files if contents have changed.\n"
 "                  Extract: overwrite existing output files.\n"
@@ -1504,6 +1510,7 @@ int Jidac::doCommand(int argc, const char** argv) {
   summary=0; // detailed: -1
   dotest=false;  // -test
   threads=0; // 0 = auto-detect
+  cachemb=512;
   version=DEFAULT_VERSION;
   date=0;
   sv=0;
@@ -1546,6 +1553,7 @@ int Jidac::doCommand(int argc, const char** argv) {
       all=4;
       if (i<argc-1 && isdigit(argv[i+1][0])) all=atoi(argv[++i]);
     }
+    else if (opt=="-cache" && i<argc-1) cachemb=atof(argv[++i]);
     else if (opt=="-exclude" || opt=="--exclude") {  // read excludes
       while (++i<argc && argv[i][0]!='-')
         addexcludes(excludes, argv[i]);
@@ -4110,6 +4118,41 @@ bool Jidac::equal(DTMap::const_iterator p, const char* filename) {
   return true;
 }
 
+// A block decoded by zpaq serve, kept between jobs. Opening a small file
+// stored at the end of a large block decodes the block up to the file:
+// with the methods that model the context (-m3 to -m5), that takes as
+// long for a few bytes as for the whole block. The files of the same
+// block opened next are then read from memory. A block decoded only in
+// part keeps its decoder, so that a file further in the block continues
+// the decoding where it stopped, also after a cancelled job. -cache
+// bounds the memory of the decoded bytes and of the decoders' models. A
+// job that decodes more than this limit, such as the extraction of a large
+// directory, uses the cache but adds nothing to it, so that it does not
+// evict the blocks of the files opened one by one. The cache is emptied
+// after SERVE_CACHE_IDLE_MS without a job.
+struct CachedBlock {
+  int64_t offset;     // of the block in the archive: the key
+  StringBuffer out;   // the decoded start of the block
+  InputArchive* in;   // input of d
+  libzpaq::Decompresser* d;  // resumable decoder, or 0
+  bool inSegment;     // d is between readComment() and the segment end
+  double mem;         // memory of the model of d
+  unsigned age;       // last use, for the eviction
+  bool used;          // taken by a thread, not to be evicted
+  explicit CachedBlock(int64_t o): offset(o), in(0), d(0), inSegment(false),
+      mem(0), age(0), used(false) {}
+  ~CachedBlock() {dropDecoder();}
+  void dropDecoder() {
+    delete d;
+    d=0;
+    delete in;
+    in=0;
+    inSegment=false;
+    mem=0;
+  }
+  double bytes() const {return out.capacity()+mem;}
+};
+
 // An extract job is a set of blocks with at least one file pointing to them.
 // Blocks are extracted in separate threads, set READY -> WORKING.
 // A block is extracted to memory up to the last fragment that has a file
@@ -4126,7 +4169,9 @@ struct ExtractJob {         // list of jobs
   double maxMemory;         // largest memory used by any block (test mode)
   int64_t total_size;       // bytes to extract
   int64_t total_done;       // bytes extracted so far
-  int64_t inflight;         // bytes decompressed in blocks not yet written
+  int64_t work_total;       // serve: bytes to decode, for the progress
+  int64_t decoded;          // serve: bytes decoded so far
+  bool keep;                // serve: add the blocks it decodes to the cache
 
   // Output files spanning several blocks stay open between blocks so
   // that each file is opened and closed once. A handle is removed from
@@ -4139,13 +4184,25 @@ struct ExtractJob {         // list of jobs
   unsigned clock;
 
   ExtractJob(Jidac& j): job(0), jd(j),
-      maxMemory(0), total_size(0), total_done(0), inflight(0), clock(0) {
+      maxMemory(0), total_size(0), total_done(0), work_total(0), decoded(0),
+      keep(true), clock(0) {
     init_mutex(mutex);
     for (int i=0; i<NFILEMUTEX; ++i) init_mutex(file_mutex[i]);
   }
   ~ExtractJob() {
     for (int i=0; i<NFILEMUTEX; ++i) destroy_mutex(file_mutex[i]);
     destroy_mutex(mutex);
+  }
+
+  // Report the progress to serve. Decoding takes most of the time, so
+  // the progress is the share of the work done (bytes decoded and
+  // written), counted in bytes to extract. Callers hold mutex.
+  void progress() {
+    int64_t done=total_done;
+    if (work_total>0)
+      done=int64_t(double(total_size)*(decoded+total_done)
+                   /(work_total+total_size));
+    serveProgress(jd.sv, done, total_size);
   }
 
   // Remove and return the cached handle of p, or FPNULL
@@ -4207,7 +4264,7 @@ ThreadReturn decompressThread(void* arg) {
   // Open archive for reading
   InputArchive in(job.jd.archive.c_str(), job.jd.password);
   if (!in.isopen()) return 0;
-  StringBuffer out;
+  StringBuffer own;  // decoded block, when not serving
 
   // Look for next READY job.
   int next=0;  // current job
@@ -4240,47 +4297,91 @@ ThreadReturn decompressThread(void* arg) {
       output_size+=job.jd.ht[b.start+j].usize;
     }
 
+    // serve keeps the blocks it decodes, and the decoder of a block
+    // decoded only in part, for the following jobs (see CachedBlock). A
+    // job too large for the cache only uses the blocks already there.
+    CachedBlock* cb=job.jd.sv ? serveCacheTake(job.jd.sv, b.offset, job.keep)
+                              : 0;
+    StringBuffer& out=cb ? cb->out : own;
+    if (!cb) own.resize(0);
+
     // Decompress
     double mem=0;  // how much memory used to decompress
-    int64_t counted=0;  // bytes of this block added to job.inflight
+    int64_t counted=0;  // bytes of this block added to job.decoded
     try {
       assert(b.start>0);
       assert(b.start<job.jd.ht.size());
       assert(b.size>0);
       assert(b.start+b.size<=job.jd.ht.size());
-      in.seek(b.offset, SEEK_SET);
-      libzpaq::Decompresser d;
-      d.setInput(&in);
-      out.resize(0);
-      assert(b.usize>=0);
-      assert(b.usize<=0xffffffffu);
-      out.setLimit(b.usize);
-      d.setOutput(&out);
-      if (!d.findBlock(&mem)) error("archive block not found");
-      if (mem>job.maxMemory) job.maxMemory=mem;
-      while (d.findFilename()) {
-        d.readComment();
-        while (out.size()<output_size && !serveStopped(job.jd.sv)
-               && d.decompress(1<<14)) {
-          if (job.jd.sv) {  // progress within a large block
-            lock(job.mutex);
-            job.inflight+=int64_t(out.size())-counted;
-            counted=out.size();
-            serveProgress(job.jd.sv, job.total_done+job.inflight,
-                          job.total_size);
-            release(job.mutex);
-          }
+      if (out.size()<output_size) {  // not in the cache
+        libzpaq::Decompresser dl;  // decoder when not serving
+        libzpaq::Decompresser* d=&dl;
+        bool seg=false;  // d is inside a segment
+        if (cb && cb->d) {  // continue where the last job stopped
+          d=cb->d;
+          seg=cb->inSegment;
         }
-        if (serveStopped(job.jd.sv)) return 0;
-        lock(job.mutex);
-        if (!job.jd.sv)
-          print_progress(job.total_size, job.total_done, job.jd.summary);
-        if (job.jd.summary<=0)
-          printf("[%d..%d] -> %1.0f\n", b.start, b.start+b.size-1,
-              out.size()+0.0);
-        release(job.mutex);
-        if (out.size()>=output_size) break;
-        d.readSegmentEnd();
+        else {  // decode from the start of the block
+          InputArchive* src=&in;
+          if (cb) {
+            cb->dropDecoder();
+            cb->in=new InputArchive(job.jd.archive.c_str(), job.jd.password);
+            if (!cb->in->isopen()) error("cannot open the archive");
+            cb->d=new libzpaq::Decompresser;
+            src=cb->in;
+            d=cb->d;
+          }
+          src->seek(b.offset, SEEK_SET);
+          d->setInput(src);
+          out.resize(0);
+          assert(b.usize>=0);
+          assert(b.usize<=0xffffffffu);
+          out.setLimit(b.usize);
+          d->setOutput(&out);
+          if (!d->findBlock(&mem)) error("archive block not found");
+          if (cb) cb->mem=mem;
+          if (mem>job.maxMemory) job.maxMemory=mem;
+        }
+        const int64_t start=out.size();  // decoded by earlier jobs
+        out.reserve(output_size);  // at once rather than by doubling
+        while (out.size()<output_size) {
+          if (!seg) {
+            if (!d->findFilename()) break;
+            d->readComment();
+            seg=true;
+          }
+          while (out.size()<output_size && !serveStopped(job.jd.sv)
+                 && d->decompress(1<<14)) {
+            if (job.jd.sv) {  // progress within a large block
+              lock(job.mutex);
+              job.decoded+=int64_t(out.size())-start-counted;
+              counted=int64_t(out.size())-start;
+              job.progress();
+              release(job.mutex);
+            }
+          }
+          if (serveStopped(job.jd.sv)) {  // keep d for a later job
+            if (cb) {
+              cb->inSegment=seg;
+              serveCachePut(job.jd.sv, cb, true);
+            }
+            return 0;
+          }
+          lock(job.mutex);
+          if (!job.jd.sv)
+            print_progress(job.total_size, job.total_done, job.jd.summary);
+          if (job.jd.summary<=0)
+            printf("[%d..%d] -> %1.0f\n", b.start, b.start+b.size-1,
+                out.size()+0.0);
+          release(job.mutex);
+          if (out.size()>=output_size) break;
+          d->readSegmentEnd();
+          seg=false;
+        }
+        if (cb) {  // the decoder is of no use once the block is decoded
+          cb->inSegment=seg;
+          if (!seg || out.size()>=uint64_t(b.usize)) cb->dropDecoder();
+        }
       }
       if (out.size()<output_size) {
         lock(job.mutex);
@@ -4320,12 +4421,13 @@ ThreadReturn decompressThread(void* arg) {
     // If out of memory, let another thread try
     catch (std::bad_alloc& e) {
       lock(job.mutex);
-      job.inflight-=counted;
+      job.decoded-=counted;
       fflush(stdout);
       fprintf(stderr, "Job %d killed: %s\n", jobNumber, e.what());
       b.state=Block::READY;
       b.extracted=0;
       out.resize(0);
+      if (cb) serveCachePut(job.jd.sv, cb, false);
       release(job.mutex);
       return 0;
     }
@@ -4333,11 +4435,11 @@ ThreadReturn decompressThread(void* arg) {
     // Other errors: assume bad input
     catch (std::exception& e) {
       lock(job.mutex);
-      job.inflight-=counted;
       fflush(stdout);
       fprintf(stderr, "Job %d: skipping [%u..%u] at %1.0f: %s\n",
               jobNumber, b.start+b.extracted, b.start+b.size-1,
               b.offset+0.0, e.what());
+      if (cb) serveCachePut(job.jd.sv, cb, false);
       release(job.mutex);
       continue;
     }
@@ -4447,7 +4549,7 @@ ThreadReturn decompressThread(void* arg) {
         offset+=usize;
         lock(job.mutex);
         job.total_done+=usize;
-        serveProgress(job.jd.sv, job.total_done, job.total_size);
+        job.progress();
         release(job.mutex);
       } // end for j
 
@@ -4465,11 +4567,7 @@ ThreadReturn decompressThread(void* arg) {
       }
       release(fmutex);
     } // end for ip
-    if (counted) {
-      lock(job.mutex);
-      job.inflight-=counted;
-      release(job.mutex);
-    }
+    if (cb) serveCachePut(job.jd.sv, cb, true);
   } // end while true
 
   // Last block
@@ -4787,6 +4885,22 @@ int Jidac::extractFiles(int64_t sz) {
     writeJidacHeader(&out, ver[1].date, csize, 1);
     out.close();
     return 0;
+  }
+
+  // serve: the bytes to decode, for the progress (ExtractJob::progress),
+  // and whether the job is small enough to add its blocks to the cache
+  if (sv) {
+    int64_t all=0;  // bytes of the blocks up to the last fragment needed
+    for (unsigned i=0; i<block.size(); ++i) {
+      const Block& b=block[i];
+      if (b.size==0 || b.usize<0) continue;
+      int64_t need=0;
+      for (unsigned j=0; j<b.size; ++j) need+=ht[b.start+j].usize;
+      all+=need;
+      need-=serveCacheHas(sv, b.offset, need);
+      if (need>0) job.work_total+=need;
+    }
+    job.keep=all<=cachemb*1000000.0;
   }
 
   // Decompress archive in parallel
@@ -5155,11 +5269,124 @@ struct ServeState {
   bool joined;             // the thread of the last job was joined
   ThreadID tid;            // thread of the last job
   int64_t last;            // time of the last progress event (ms)
-  ServeState(): out(0), stop(false), busy(false), joined(true), last(0) {
+  map<int64_t, CachedBlock*> cache;  // decoded blocks by offset
+  Mutex cmutex;            // protects cache, cclock and the used flags
+  unsigned cclock;         // ages of the cached blocks
+  double climit;           // bytes the cached blocks may use (-cache)
+  std::atomic<int64_t> cused;  // time of the last use of the cache (ms)
+  std::atomic<bool> quit;  // stop the thread that empties the idle cache
+  ThreadID ctid;           // that thread
+  ServeState(): out(0), stop(false), busy(false), joined(true), last(0),
+      cclock(0), climit(0), cused(0), quit(false) {
     init_mutex(mutex);
+    init_mutex(cmutex);
   }
-  ~ServeState() {destroy_mutex(mutex);}
+  ~ServeState() {
+    for (map<int64_t, CachedBlock*>::iterator i=cache.begin();
+         i!=cache.end(); ++i)
+      delete i->second;
+    destroy_mutex(cmutex);
+    destroy_mutex(mutex);
+  }
 };
+
+// Take the cached block at offset for one thread. If there is none, add
+// a new empty one if add, else return 0.
+CachedBlock* serveCacheTake(ServeState* s, int64_t offset, bool add) {
+  lock(s->cmutex);
+  CachedBlock* c=0;
+  map<int64_t, CachedBlock*>::iterator i=s->cache.find(offset);
+  if (i!=s->cache.end()) c=i->second;
+  else if (add) c=s->cache[offset]=new CachedBlock(offset);
+  if (c) {
+    assert(!c->used);
+    c->used=true;
+  }
+  release(s->cmutex);
+  return c;
+}
+
+// Bytes among the first need of the block at offset that will not be
+// decoded again: those kept, unless they are too few and their decoder
+// was dropped, since decoding then starts over
+int64_t serveCacheHas(ServeState* s, int64_t offset, int64_t need) {
+  int64_t r=0;
+  lock(s->cmutex);
+  map<int64_t, CachedBlock*>::iterator i=s->cache.find(offset);
+  if (i!=s->cache.end()) {
+    const int64_t n=i->second->out.size();
+    if (n>=need) r=need;
+    else if (i->second->d) r=n;
+  }
+  release(s->cmutex);
+  return r;
+}
+
+// Give back a block taken by serveCacheTake(), dropped unless keep. Then,
+// while the cache uses more than its limit, drop the decoders of the
+// least recently used blocks, then these blocks.
+void serveCachePut(ServeState* s, CachedBlock* c, bool keep) {
+  lock(s->cmutex);
+  s->cused=mtime();
+  c->used=false;
+  c->age=++s->cclock;
+  if (!keep) {
+    s->cache.erase(c->offset);
+    delete c;
+  }
+  for (int pass=0; pass<2; ++pass) {
+    while (true) {
+      double total=0;
+      CachedBlock* old=0;  // oldest block to shrink
+      for (map<int64_t, CachedBlock*>::iterator i=s->cache.begin();
+           i!=s->cache.end(); ++i) {
+        CachedBlock* e=i->second;
+        total+=e->bytes();
+        if (!e->used && (pass || e->d) && (!old || e->age<old->age)) old=e;
+      }
+      if (total<=s->climit || !old) break;
+      if (pass==0) old->dropDecoder();
+      else {
+        s->cache.erase(old->offset);
+        delete old;
+      }
+    }
+  }
+  release(s->cmutex);
+}
+
+// Without a job for this long, the cache is emptied: the blocks of a
+// browsing session are worth keeping, not hundreds of MB held for hours.
+#ifndef SERVE_CACHE_IDLE_MS
+#define SERVE_CACHE_IDLE_MS 600000
+#endif
+
+// Empty the cache once it has been idle for SERVE_CACHE_IDLE_MS
+ThreadReturn serveCacheThread(void* arg) {
+  ServeState& s=*(ServeState*)arg;
+  while (!s.quit) {
+#ifdef unix
+    usleep(250000);
+#else
+    Sleep(250);
+#endif
+    if (s.busy || mtime()-s.cused<SERVE_CACHE_IDLE_MS) continue;
+    bool freed=false;
+    lock(s.cmutex);
+    for (map<int64_t, CachedBlock*>::iterator i=s.cache.begin();
+         i!=s.cache.end();) {
+      if (i->second->used) ++i;
+      else {
+        delete i->second;
+        s.cache.erase(i++);
+        freed=true;
+      }
+    }
+    release(s.cmutex);
+    if (freed) libzpaq::releaseLargePages();  // the models of the decoders
+  }
+  return 0;
+}
 
 // Called by read_archive() for each update of a file
 void serveAdd(ServeState* s, const string& fn, int v, const DT& d) {
@@ -5382,6 +5609,10 @@ ThreadReturn serveJobThread(void* arg) {
   }
   if (s.stop) status="cancelled";
 
+  // The models of the decoders dropped by the job, kept in large pages
+  // for reuse, would otherwise stay in memory until the server exits
+  libzpaq::releaseLargePages();
+
   // Files started but not finished, so that an interface can delete them.
   // Files with no fragment written were not created (or not truncated).
   string r;
@@ -5419,6 +5650,7 @@ ThreadReturn serveJobThread(void* arg) {
 
 int Jidac::serve() {
   ServeState s;
+  s.climit=cachemb*1000000.0;
 
   // The protocol owns the original stdout. What the rest of zpaq prints
   // goes to stderr, including the banner still in the buffer of stdout.
@@ -5474,6 +5706,7 @@ int Jidac::serve() {
     }
   }
   const vector<Block> block0=block;  // blocks before any extraction
+  run(s.ctid, serveCacheThread, &s);
   fprintf(s.out, "READY\t1\t%d\t%u\t%1.0f\t%d\n", nver, unsigned(s.h.size()),
           usSince(t0)/1000.0, errors);
   fflush(s.out);
@@ -5765,6 +5998,8 @@ int Jidac::serve() {
   // quit or end of input: stop the job
   if (s.busy) s.stop=true;
   if (!s.joined) join(s.tid);
+  s.quit=true;
+  join(s.ctid);
   fclose(s.out);
   sv=0;
   return 0;

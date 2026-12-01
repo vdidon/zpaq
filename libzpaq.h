@@ -314,6 +314,8 @@ input size is unknown.
     void reset();                 // discard contents and free memory
     void resize(size_t n);        // truncate to n bytes
     void swap(StringBuffer& s);   // exchange contents efficiently
+    void reserve(size_t n);       // allocate n bytes in advance
+    size_t capacity() const;      // number of bytes allocated
   };
 
 The constructor sets the inital allocation size after the first
@@ -894,6 +896,9 @@ int toU16(const char* p);
 // Implemented in libzpaq.cpp, Windows only for now.
 void* allocLargePages(size_t nb);
 void freeLargePages(void* p, size_t nb);
+// Give the kept blocks back to the system, for a process that lives on
+// after its work, such as zpaq serve between two jobs.
+void releaseLargePages();
 
 // An Array of T is cleared and aligned on a 64 byte address
 //   with no constructors called. No copy or assignment.
@@ -1416,17 +1421,6 @@ class StringBuffer: public libzpaq::Reader, public libzpaq::Writer {
   size_t limit;      // max size, default = -1
   const size_t init; // initial size on first use after reset
 
-  // Increase capacity to a without changing size
-  void reserve(size_t a) {
-    assert(!al==!p);
-    if (a<=al) return;
-    unsigned char* q=0;
-    if (a>0) q=(unsigned char*)(p ? realloc(p, a) : malloc(a));
-    if (a>0 && !q) error("Out of memory");
-    p=q;
-    al=a;
-  }
-
   // Enlarge al to make room to write at least n bytes.
   void lengthen(size_t n) {
     assert(wpos<=al);
@@ -1442,6 +1436,21 @@ class StringBuffer: public libzpaq::Reader, public libzpaq::Writer {
   StringBuffer(const StringBuffer&);
 
 public:
+
+  // Increase capacity to a without changing size. Reserving the final
+  // size spares the copies of the growth by doubling.
+  void reserve(size_t a) {
+    assert(!al==!p);
+    if (a<=al) return;
+    unsigned char* q=0;
+    if (a>0) q=(unsigned char*)(p ? realloc(p, a) : malloc(a));
+    if (a>0 && !q) error("Out of memory");
+    p=q;
+    al=a;
+  }
+
+  // Number of bytes allocated
+  size_t capacity() const {return al;}
 
   // Direct access to data
   unsigned char* data() {assert(p || wpos==0); return p;}

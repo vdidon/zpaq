@@ -38,6 +38,7 @@ The following options apply:
 |---|---|
 | `-key` *password* | Open an encrypted archive. With `-key -`, the password is read from the first line of stdin, so that it does not appear in the list of processes. |
 | `-threads` *N* | Threads used by `extract` and `test` (default: the number of cores). |
+| `-cache` *N* | Megabytes of decoded blocks kept between jobs (default: 512; see [Block cache](#block-cache)). |
 | `-noattributes` | Report and restore no attributes. |
 | `-only`, `-not`, `--exclude` | Load only the matching paths, as `list` would show them. |
 
@@ -270,6 +271,52 @@ come after this `OK`.
 - **Dates and attributes.** The dates and attributes of files and
   directories are restored, and empty directories are created.
 
+### Block cache
+
+zpaq stores files in blocks of up to 64 MB, compressed as a whole. A block
+cannot be decoded from the middle: to get a file, zpaq decodes the block
+from its start up to the end of the file. With the methods that model the
+context (`-m3` to `-m5`), that takes as long for a file of a few bytes as
+for 64 MB of data: one or two minutes at `-m5`.
+
+The server keeps what it decodes, so that this cost is paid once per
+block:
+
+- A file whose data was already decoded by an earlier job is written from
+  memory, without reading the archive.
+- The decoder of a block decoded only up to some file is kept as well,
+  when the memory allows it. A file further in the block then continues
+  the decoding where it stopped, instead of starting over. A cancelled
+  job also leaves its decoder, so that extracting the same file again
+  goes on from where the cancel stopped it.
+
+`-cache` *N* bounds the memory of the kept blocks, in MB: the memory
+allocated for their decoded bytes plus that of the decoders' models, as
+declared by the blocks. The limit is applied each time a block is done:
+the decoders of the least recently used blocks are dropped first, then
+these blocks. The model of `-m5` declares about 900 MB, so with the
+default limit only the decoded bytes of such blocks are kept. `-cache 0`
+keeps nothing.
+
+- **Large jobs.** A job that decodes more than the limit (the blocks up
+  to the last fragment it needs), such as the extraction of a large
+  directory, uses the blocks already kept but adds none: it would only
+  replace the blocks of the files opened one by one with its own last
+  blocks. It decodes as `zpaq extract` does.
+- **Idle server.** After 10 minutes without a job, the cache is emptied
+  and its memory given back to the system.
+- **Memory while a job runs.** The blocks being decoded are not counted
+  until they are done: each thread holds one, as `zpaq extract` does.
+
+Measured on an archive made with `-m5` (Windows 11, Ryzen 7 7840HS), for
+two files near the end of the same 64 MB block:
+
+| | Without the cache | With the cache |
+|---|---|---|
+| First file (975 bytes, at 64.5 MB in the block) | 132 s | 130 s |
+| Second file (244 bytes, earlier in the block) | 153 s | 0.1 s |
+| Private memory of the server after both | 48 MB | 177 MB, 64 MB of which for the block |
+
 `test` *version path...* works the same way, but it only decompresses the
 selected files and checks their SHA-1 checksums, without writing anything.
 
@@ -280,9 +327,13 @@ two answers, never inside one. A client reads them in the same stream:
 every line that starts with `E` is an event.
 
 - **`E progress` *done total*.** The number of bytes written (or checked)
-  so far, out of the total. It is sent at most 4 times per second. Inside a
-  large block, *done* is an estimate based on the decompressed data. In the
-  streaming format, no progress is reported.
+  so far, out of the total. It is sent at most 4 times per second. Since
+  decoding takes most of the time, *done* is the share of the work done
+  (bytes to decode, then bytes to write), counted in bytes of the total:
+  extracting a small file from the end of a large block moves *done*
+  while the block is decoded. Blocks whose method outputs its data at the
+  end only (BWT, often chosen by `-m3`) report no progress until then.
+  In the streaming format, no progress is reported.
 - **`E incomplete` *path*.** A file that was started but not finished,
   because the job was cancelled or failed: it exists at *path*, the
   destination path as written, with part of its contents. One line per

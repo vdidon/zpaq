@@ -276,9 +276,18 @@ void freeLargePages(void* p, size_t nb) {
   if (!kept) VirtualFree(p, 0, MEM_RELEASE);
 }
 
+void releaseLargePages() {
+  AcquireSRWLockExclusive(&largePoolLock);
+  for (int i=0; i<largePoolCount; ++i)
+    VirtualFree(largePool[i].p, 0, MEM_RELEASE);
+  largePoolCount=0;
+  ReleaseSRWLockExclusive(&largePoolLock);
+}
+
 #else
 void* allocLargePages(size_t) {return 0;}
 void freeLargePages(void*, size_t) {}
+void releaseLargePages() {}
 #endif
 
 //////////////////////////// SHA1 ////////////////////////////
