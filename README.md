@@ -90,6 +90,8 @@ the original code.
   (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3`) in Windows, a block
   device such as `/dev/sdb` in Linux. It is read again at each update,
   mounted or not. `extract` writes it to a file only, never back to a disk.
+- `extract -force` truncates an existing file in Windows: a shorter file
+  written over a longer one kept the end of the old contents.
 - Read errors on the archive are reported instead of being taken for its end.
 - The Makefile builds on Windows with MinGW-w64, and `make check` round-trips
   data with long and far LZ77 matches.

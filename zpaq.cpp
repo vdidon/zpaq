@@ -548,6 +548,12 @@ FP fopen(const char* filename, MODE mode) {
                       NULL, disp, flags, NULL);
   if (h!=INVALID_HANDLE_VALUE && mode==RB && isDeviceName(filename))
     openDisk(h);
+
+  // wb truncates an existing file, as in C. CREATE_ALWAYS would do it but
+  // fails on hidden and system files.
+  if (h!=INVALID_HANDLE_VALUE && mode==WB
+      && GetLastError()==ERROR_ALREADY_EXISTS)
+    SetEndOfFile(h);
   return h;
 }
 
