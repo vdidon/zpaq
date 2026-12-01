@@ -91,11 +91,9 @@ the original code.
   device such as `/dev/sdb` in Linux. It is read again at each update,
   mounted or not. `extract` writes it to a file only, never back to a disk.
 - `serve` keeps the index of every version in memory and answers the
-  requests of a graphical interface on stdin/stdout: the contents of a
-  directory, the history of a file or a search at any version, in under
-  100 ms on an archive of 2 million paths and 56 versions after a 5 to 7 s
-  start, and extraction or test in the background with progress and
-  cancellation. The protocol is described in [`zpaq.pod`](zpaq.pod).
+  requests of a graphical interface on stdin/stdout: browsing, history and
+  search at any version, and extraction in the background. See
+  [`doc/serve.md`](doc/serve.md).
 - `-key -` reads the password from the first line of stdin, so that it does
   not appear in the list of processes.
 - `extract -force` truncates an existing file in Windows: a shorter file

@@ -295,6 +295,9 @@ estimate while a block is decompressed) and, at the end, C<E end>
 I<status files skipped errors bytes>, where I<status> is C<ok>,
 C<cancelled> or C<error> followed by a message.
 
+F<doc/serve.md> in the source distribution has examples and a client in
+Python.
+
 =back
 
 =head1 OPTIONS
